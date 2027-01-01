@@ -804,3 +804,165 @@ def flash_base_for_total(total):
     STC32G144K246: 0xFC2800, 64 KiB models: 0xFF0000).
     """
     return 0x1000000 - total
+
+
+# Factory preset IRC trim tables from STC-ISP v6.96S .rdata (VA 0x513b30,
+# 0x513b58, 0x513ba8, 0x513bf8, 0x513c48).  Each entry is
+# (base_frequency_hz, status_packet_byte_offset).  The status byte holds the
+# factory trim adjust value for that base frequency.
+PRESET_TRIM_TABLES = {
+    # Used by categories 0x2d..0x34 (STC8A/STC8F) when the flags condition in
+    # FUN_0043d580 selects the legacy table.
+    'T1': (
+        (22118400, 25),
+        (24000000, 26),
+        (18432000, 42),
+        (20000000, 43),
+        (27000000, 44),
+    ),
+    # Used by categories >= 0x35 with (flags & 0x3000) != 0x1000 and
+    # (flags & 0x4000) == 0.
+    'T2': (
+        (22118400, 25),
+        (24000000, 26),
+        (20000000, 42),
+        (27000000, 43),
+        (30000000, 44),
+        (33177600, 45),
+        (35000000, 46),
+        (36864000, 47),
+        (40000000, 48),
+        (45000000, 49),
+    ),
+    # Default table for most USB-capable STC8/STC32 models.
+    'T3': (
+        (22118400, 25),
+        (24000000, 26),
+        (27000000, 42),
+        (30000000, 43),
+        (33177600, 44),
+        (35000000, 45),
+        (36864000, 46),
+        (40000000, 47),
+        (44236800, 48),
+        (45158400, 49),
+    ),
+    # Category 0x54 (STC32F12K) high-speed preset table.
+    'T4': (
+        (22118400, 25),
+        (24000000, 26),
+        (40000000, 42),
+        (45158400, 43),
+        (48000000, 44),
+        (50803200, 45),
+        (52000000, 46),
+        (56000000, 47),
+        (60000000, 48),
+        (64000000, 49),
+    ),
+    # Category 0x59 (STC32G144K246) high-speed preset table.
+    'T5': (
+        (22118400, 25),
+        (24000000, 26),
+        (40000000, 42),
+        (45158400, 43),
+        (48000000, 44),
+        (50803200, 45),
+        (52000000, 46),
+        (56000000, 47),
+        (60000000, 48),
+        (64000000, 49),
+    ),
+}
+
+
+def preset_trim_table_key(magic):
+    """Return the STC-ISP preset trim table key (T1..T5) or None."""
+    flags = flags_for_magic(magic)
+    category_flags = flags & 0x7f8000
+    if (flags & 0x3000) != 0x1000 and (flags & 0x4000) == 0:
+        if category_flags < 0x168000:
+            return None
+        if category_flags < 0x1a8000:
+            return 'T1'
+        return 'T2'
+    if category_flags == 0x2c8000:
+        return 'T5'
+    if category_flags == 0x2a0000:
+        return 'T4'
+    return 'T3'
+
+
+def select_preset_trim(magic, target_hz, bsl_version, bsl_minor, status):
+    """Port of STC-ISP v6.96S FUN_0043d580 + FUN_0043da10.
+
+    Returns ``(mode, value)``:
+
+    * ``("preset", (frequency_hz, (trim_adjust, trim_range), divider))``
+    * ``("fallback", None)`` for old BSL versions that use FUN_0043d430
+      (current status frequency/trim) instead of the preset tables.
+    * ``("error", None)`` if the requested frequency cannot be generated
+      by the selected preset table/BSL path.
+    """
+    if target_hz <= 0:
+        return "fallback", None
+
+    key = preset_trim_table_key(magic)
+    table = PRESET_TRIM_TABLES.get(key)
+    chosen = None
+    if table:
+        for table_index, (entry_freq, status_index) in enumerate(table):
+            ratio = entry_freq / float(target_hz)
+            divider = int(ratio + 0.5)
+            if (0 < divider < 256 and
+                    abs(ratio - divider) < 0.005):
+                chosen = (table_index, entry_freq, status_index, divider)
+                break
+
+    # FUN_0043da10 only uses the tables for BSL >= 7.4 or 7.3.12+.
+    modern = bsl_version >= 0x74
+    legacy_preset = (bsl_version == 0x73 and bsl_minor >= 0x0c)
+    if not modern and not legacy_preset:
+        return "fallback", None
+    if chosen is None:
+        return "error", None
+
+    table_index, entry_freq, status_index, divider = chosen
+
+    def status_byte(index):
+        return status[index] if index < len(status) else 0
+
+    # T1 does not initialize the fields used by the newer BSL path.
+    if key == 'T1' and modern:
+        return "error", None
+    # T4/T5 do not initialize the fields used by the 7.3.12 path.
+    if key in ('T4', 'T5') and not modern:
+        return "error", None
+
+    adjust = status_byte(status_index)
+    frequency = entry_freq // divider
+
+    if key == 'T1':
+        # Legacy 7.3.12+ path: range byte 0, divider from 0x6a8.
+        return "preset", (frequency, (adjust, 0x00), divider)
+
+    if key in ('T4', 'T5'):
+        # New path: range is 0x10 below 33 MHz, 0x20 otherwise; no extra
+        # high-frequency status-bit override in these tables.
+        range_byte = 0x10 if entry_freq < 33000000 else 0x20
+        return "preset", (frequency, (adjust, range_byte), divider)
+
+    # T2/T3
+    if modern:
+        range_byte = 0x20 if entry_freq < 35000000 else 0x30
+        # For table entries 2..9, BSL 7.4.8+ refines the 0x20/0x30 range
+        # choice using status byte 50 ([0x6ac] = 0x32).
+        if table_index >= 2 and bsl_minor >= 8:
+            if status_byte(50) & (1 << (table_index - 2)):
+                range_byte = 0x30
+            else:
+                range_byte = 0x20
+        return "preset", (frequency, (adjust, range_byte), divider)
+    else:
+        range_byte = 0x80 if entry_freq < 27000000 else 0x00
+        return "preset", (frequency, (adjust, range_byte), divider)

@@ -5,7 +5,7 @@ Call stcgal with ```-h``` for usage information.
 
 ```
 usage: stcgal [-h] [-e] [-a] [-A {dtr,rts}] [-r RESETCMD]
-              [-P {stc89,stc12a,stc12b,stc12,stc15a,stc15,stc8,stc8d,stc8g,usb15,auto}]
+              [-P {stc89,stc12a,stc12b,stc12,stc15a,stc15,stc8,stc8d,stc8g,usb15,usb8,auto}]
               [-p PORT] [-b BAUD] [-l HANDSHAKE] [-o OPTION] [-t TRIM] [-D]
               [-V]
               [code_image] [eeprom_image]
@@ -27,7 +27,7 @@ options:
   -r RESETCMD, --resetcmd RESETCMD
                         shell command for board power-cycling (instead of DTR
                         assertion)
-  -P {stc89,stc12a,stc12b,stc12,stc15a,stc15,stc8,stc8d,stc8g,usb15,auto}, --protocol {stc89,stc12a,stc12b,stc12,stc15a,stc15,stc8,stc8d,stc8g,usb15,auto}
+  -P {stc89,stc12a,stc12b,stc12,stc15a,stc15,stc8,stc8d,stc8g,usb15,usb8,auto}, --protocol {stc89,stc12a,stc12b,stc12,stc15a,stc15,stc8,stc8d,stc8g,usb15,usb8,auto}
                         protocol version (default: auto)
   -p PORT, --port PORT  serial port device
   -b BAUD, --baud BAUD  transfer baud rate (default: 115200)
@@ -68,6 +68,7 @@ and MCU series is as follows:
 * ```stc8d``` All STC8 and STC32 series
 * ```stc8g``` STC8G1 and STC8H1 series
 * ```usb15``` USB support on STC15W4 series
+* ```usb8``` USB-HID ISP (STC USB Writer, VID:PID 34bf:1001) on STC8/STC32 series
 
 The text files in the doc/reverse-engineering subdirectory provide an
 overview over the reverse engineered protocols used by the BSLs. For
@@ -269,3 +270,32 @@ used. USB support in stcgal is experimental and might change in the
 future. USB mode is enabled by using the ```usb15``` protocol. The
 port (```-p```) flag as well as the baudrate options are ignored for
 the USB protocol. RC frequency trimming is not supported.
+
+STC8/STC32 devices with the factory hardware USB bootloader (showing up
+as `STC USB-ISP` / `STC USB Writer`, VID:PID `34bf:1001`) can be
+programmed in USB-HID mode with the ```usb8``` protocol:
+
+```
+$ stcgal -P usb8 firmware.hex
+```
+
+The ```-p``` port and ```-b``` baudrate options are ignored. Prefer
+installing ```hidapi``` (`pip install hidapi`, included in the `usb`
+extra); stcgal also has a pyusb interrupt-endpoint fallback. On Linux
+make sure the device node is accessible, for example:
+
+```
+echo 'SUBSYSTEM=="usb", ATTR{idVendor}=="34bf", ATTR{idProduct}=="1001", MODE="666"' | sudo tee /etc/udev/rules.d/99-STC-ISP.rules
+echo 'KERNEL=="hidraw*", ATTRS{idVendor}=="34bf", ATTRS{idProduct}=="1001", MODE="666"' | sudo tee -a /etc/udev/rules.d/99-STC-ISP.rules
+sudo udevadm control --reload-rules
+```
+
+To enter the factory USB bootloader, reconnect USB with P3.2 held low
+(or follow the board's BOOT procedure). Hardware USB ISP cannot run
+dynamic RC calibration: without ```-t``` the current frequency and
+factory trim reported by the bootloader are kept; with ```-t``` the
+frequency must be reachable from the model's STC-ISP preset trim table
+using an integer divider (for example 24 MHz, 12 MHz, 40 MHz on
+STC8H8K64U). Unsupported preset frequencies are rejected before
+programming. See `doc/reverse-engineering/stc8-usb-hid-protocol.md`
+for the protocol details and limitations (no user-key `07` packet).

@@ -37,7 +37,8 @@ from stcgal.options import Stc15AOption
 from stcgal.options import Stc8Option
 from stcgal.options import Stc8h8k64uOption
 from stcgal.options import Stc8xOption
-from stcgal.stc8meta import layout_for_magic, flags_for_magic, category_for_magic
+from stcgal.stc8meta import (layout_for_magic, flags_for_magic,
+    category_for_magic, select_preset_trim)
 from abc import ABC
 from abc import abstractmethod
 import functools
@@ -49,6 +50,13 @@ try:
     _usb_available = True
 except ImportError:
     _usb_available = False
+
+try:
+    import hid as _hidapi
+    _hid_available = True
+except ImportError:
+    _hidapi = None
+    _hid_available = False
 
 
 class StcFramingException(Exception):
@@ -98,6 +106,7 @@ class StcBaseProtocol(ABC):
         self.progress = None
         self.progress_cb = self.progress_bar_cb
         self.linearBaseAddress = 0
+        self.code_data = None
 
     def progress_text_cb(self, current, written, maximum):
         print(current, written, maximum)
@@ -2655,3 +2664,483 @@ class Stc8gProtocol(Stc8dProtocol):
 
     def __init__(self, port, handshake, baud, trim):
         Stc8dProtocol.__init__(self, port, handshake, baud, trim)
+
+
+class _HidApiDevice:
+    """Thin wrapper around hidapi devices producing 64-byte reports."""
+
+    def __init__(self, device):
+        self._device = device
+
+    def write_report(self, report):
+        report = bytes(report)
+        if len(report) < 64:
+            report += b"\x00" * (64 - len(report))
+        # hidapi expects the report ID byte (0 for unnumbered reports) first.
+        result = self._device.write(bytes([0x00]) + report)
+        if isinstance(result, int) and result < 0:
+            raise IOError("failed to write USB HID report")
+
+    def read_report(self, timeout_ms):
+        try:
+            data = self._device.read(64, timeout_ms)
+        except (IOError, OSError) as exc:
+            raise StcFramingException("USB HID read failed: %s" % exc)
+        if not data:
+            return b""
+        data = bytes(data)
+        # Tolerate hidapi backends that leave the report ID byte in place.
+        if (len(data) == 65 and data[0] == 0x00):
+            data = data[1:]
+        elif (len(data) >= 3 and data[0] == 0x00 and
+              data[1:3] == b"\x46\xb9"):
+            data = data[1:]
+        return data
+
+    def close(self):
+        try:
+            self._device.close()
+        except Exception:
+            pass
+
+
+class _PyUsbHidDevice:
+    """pyusb fallback transport using the HID interrupt endpoints."""
+
+    def __init__(self, dev, ep_in, ep_out, interface, detached):
+        self._dev = dev
+        self._ep_in = ep_in
+        self._ep_out = ep_out
+        self._interface = interface
+        self._detached = detached
+
+    def write_report(self, report):
+        report = bytes(report)
+        if len(report) < 64:
+            report += b"\x00" * (64 - len(report))
+        try:
+            written = self._dev.write(self._ep_out.bEndpointAddress,
+                                      report, timeout=1000)
+        except usb.core.USBError as exc:
+            raise IOError("failed to write USB HID report: %s" % exc)
+        if written != len(report):
+            raise IOError("short USB HID write (%d/%d bytes)" %
+                          (written, len(report)))
+
+    def read_report(self, timeout_ms):
+        try:
+            data = self._dev.read(self._ep_in.bEndpointAddress, 64,
+                                  timeout=timeout_ms)
+        except usb.core.USBError as exc:
+            err = getattr(exc, "errno", None)
+            if err in (None, errno.ETIMEDOUT):
+                return b""
+            raise StcFramingException("USB HID read failed: %s" % exc)
+        return bytes(data)
+
+    def close(self):
+        try:
+            usb.util.release_interface(self._dev, self._interface.bInterfaceNumber)
+        except Exception:
+            pass
+        if self._detached:
+            try:
+                self._dev.attach_kernel_driver(self._interface.bInterfaceNumber)
+            except Exception:
+                pass
+        try:
+            usb.util.dispose_resources(self._dev)
+        except Exception:
+            pass
+
+
+def _open_hid_device(vid, pid):
+    """Open the first HID device with VID/PID using hidapi or pyusb.
+
+    Returns a transport object or None if no matching device is present.
+    Raises IOError if the device exists but cannot be accessed.
+    """
+    if _hid_available:
+        try:
+            devices = _hidapi.enumerate(vid, pid)
+        except Exception as exc:
+            raise IOError("USB HID enumeration failed: %s" % exc)
+        if not devices:
+            return None
+        path = devices[0].get("path")
+        try:
+            if hasattr(_hidapi, "device"):
+                dev = _hidapi.device()
+                dev.open_path(path)
+            else:
+                dev = _hidapi.Device(path=path)
+        except Exception as exc:
+            msg = str(exc)
+            raise IOError(
+                "cannot open USB HID device %04x:%04x (%s); "
+                "check udev/permissions" % (vid, pid, msg))
+        return _HidApiDevice(dev)
+
+    if _usb_available:
+        try:
+            dev = usb.core.find(idVendor=vid, idProduct=pid)
+        except usb.core.USBError as exc:
+            raise IOError("USB HID enumeration failed: %s" % exc)
+        if dev is None:
+            return None
+        detached = False
+        try:
+            try:
+                dev.set_configuration()
+            except usb.core.USBError:
+                pass
+            cfg = dev.get_active_configuration()
+            intf = None
+            for candidate in cfg:
+                if candidate.bInterfaceClass == 3:
+                    intf = candidate
+                    break
+            if intf is None:
+                intf = cfg[(0, 0)]
+            ep_in = None
+            ep_out = None
+            for ep in intf:
+                if (usb.util.endpoint_type(ep.bmAttributes) !=
+                        usb.util.ENDPOINT_TYPE_INTR):
+                    continue
+                if (usb.util.endpoint_direction(ep.bEndpointAddress) ==
+                        usb.util.ENDPOINT_IN):
+                    ep_in = ep
+                else:
+                    ep_out = ep
+            if ep_in is None or ep_out is None:
+                return None
+            try:
+                if dev.is_kernel_driver_active(intf.bInterfaceNumber):
+                    dev.detach_kernel_driver(intf.bInterfaceNumber)
+                    detached = True
+            except (NotImplementedError, usb.core.USBError):
+                pass
+            usb.util.claim_interface(dev, intf.bInterfaceNumber)
+            return _PyUsbHidDevice(dev, ep_in, ep_out, intf, detached)
+        except usb.core.USBError as exc:
+            err = getattr(exc, "errno", None)
+            msg = str(exc)
+            if (err in (errno.EACCES, errno.EPERM) or
+                    "access" in msg.lower()):
+                raise IOError(
+                    "cannot access USB HID device %04x:%04x (%s); "
+                    "check udev/permissions" % (vid, pid, msg))
+            return None
+    return None
+
+
+class StcUsb8Protocol(Stc8dProtocol):
+    """USB HID ISP protocol for the STC8/STC32 hardware USB bootloader.
+
+    Implements the raw ``46 b9 6a/68`` STC frame transported in 64-byte HID
+    reports used by the built-in "STC USB Writer" device (VID:PID
+    34bf:1001), matching STC-ISP v6.96S FUN_0044b0b0/FUN_0044a6e0/
+    FUN_0044a600.
+    """
+
+    PROGRAM_BLOCKSIZE = 128
+    USB_VID = 0x34bf
+    USB_PID = 0x1001
+    HID_REPORT_SIZE = 64
+    HID_TIMEOUT_MS = 1000
+    ERASE_TIMEOUT_MS = 30000
+    SEND_WRITE_FINISH = False
+
+    def __init__(self, port, handshake, baud, trim):
+        Stc8dProtocol.__init__(self, port, handshake, baud, trim)
+        self.dev = None
+        self.raw_status = b""
+        self.bsl_minor = 0
+
+    def dump_packet(self, data, receive=True):
+        if self.debug:
+            print("%s HID data: %s" % (("<-" if receive else "->"),
+                  Utils.hexstr(data, " ")), file=sys.stderr)
+
+    def _close_device(self):
+        if self.dev is not None:
+            try:
+                self.dev.close()
+            except Exception:
+                pass
+            self.dev = None
+
+    def _transform_status(self, raw):
+        """Mirror FUN_0044b0b0's USB HID status packet rearrangement.
+
+        The USB HID bootloader reports option bytes 0/1 at status[13]/[14]
+        instead of status[10]/[11] (or [8] for group C).  The official tool
+        moves them into the standard positions and overwrites [13]/[14]
+        with the 24 MHz / handshake-baud calibration count.
+        """
+        buf = bytearray(bytes(raw).ljust(64, b"\x00"))
+        magic = (buf[20] << 8) | buf[21]
+        category = category_for_magic(magic)
+        buf[10] = buf[13]
+        if category in (0x4c, 0x54, 0x58, 0x59):
+            buf[8] = buf[14]
+        else:
+            buf[11] = buf[14]
+        count = 0
+        if self.baud_handshake:
+            count = (24000000 // self.baud_handshake) & 0xffff
+        buf[13] = (count >> 8) & 0xff
+        buf[14] = count & 0xff
+        return bytes(buf)
+
+    def write_packet(self, packet_data, epilogue_len=0):
+        """Send one STC frame as one or more 64-byte HID reports."""
+
+        if self.dev is None:
+            raise StcProtocolException("USB HID device is not open")
+        packet = bytearray()
+        packet += self.PACKET_START
+        packet += self.PACKET_HOST
+        packet += struct.pack(">H", len(packet_data) + 6)
+        packet += packet_data
+        packet += struct.pack(">H", sum(packet[2:]) & 0xffff)
+        packet += self.PACKET_END
+        if len(packet) % self.HID_REPORT_SIZE:
+            packet += b"\x00" * (self.HID_REPORT_SIZE -
+                                 (len(packet) % self.HID_REPORT_SIZE))
+        self.dump_packet(bytes(packet), receive=False)
+        for offset in range(0, len(packet), self.HID_REPORT_SIZE):
+            self.dev.write_report(bytes(packet[offset:offset +
+                                                   self.HID_REPORT_SIZE]))
+
+    def read_packet(self, timeout_ms=None):
+        """Read and validate one STC response from a HID report."""
+
+        if self.dev is None:
+            raise StcProtocolException("USB HID device is not open")
+        if timeout_ms is None:
+            timeout_ms = self.HID_TIMEOUT_MS
+        report = self.dev.read_report(timeout_ms)
+        if not report:
+            raise StcFramingException("USB HID read timeout")
+        report = bytes(report)
+        if len(report) == 65 and report[0] == 0x00:
+            report = report[1:]
+        elif (len(report) >= 3 and report[0] == 0x00 and
+              report[1:3] == self.PACKET_START):
+            report = report[1:]
+        if len(report) < 8:
+            self.dump_packet(report)
+            raise StcFramingException("incorrect HID report size")
+        if report[0:2] != self.PACKET_START:
+            self.dump_packet(report)
+            raise StcFramingException("incorrect frame start")
+        if report[2] != self.PACKET_MCU[0]:
+            self.dump_packet(report)
+            raise StcFramingException("incorrect packet direction magic")
+        size, = struct.unpack(">H", report[3:5])
+        frame_len = size + 2
+        if size < 6 or frame_len > len(report):
+            self.dump_packet(report)
+            raise StcFramingException("invalid frame length")
+        if report[frame_len - 1] != self.PACKET_END[0]:
+            self.dump_packet(report)
+            raise StcFramingException("incorrect frame end")
+        packet_csum, = struct.unpack(">H", report[size - 1:size + 1])
+        if packet_csum != (sum(report[2:size - 1]) & 0xffff):
+            self.dump_packet(report)
+            raise StcFramingException("packet checksum mismatch")
+        self.dump_packet(report[:frame_len], receive=True)
+        return bytes(report[5:size - 1])
+
+    def connect(self, autoreset=False, resetcmd=False, resetpin=False):
+        if not _hid_available and not _usb_available:
+            raise StcProtocolException(
+                "USB HID support not available. "
+                "Install hidapi (recommended) or pyusb.")
+
+        print("Waiting for MCU, please enter USB HID ISP mode: ", end="")
+        sys.stdout.flush()
+
+        self.status_packet = None
+        while self.status_packet is None:
+            dev = _open_hid_device(self.USB_VID, self.USB_PID)
+            if dev is None:
+                time.sleep(0.5)
+                continue
+            self.dev = dev
+            try:
+                self.write_packet(bytes([0x00]))
+                raw = self.read_packet()
+                if len(raw) < 23 or raw[0] != 0x00:
+                    raise StcFramingException(
+                        "invalid USB HID status packet")
+            except (StcFramingException, StcProtocolException, IOError):
+                self._close_device()
+                time.sleep(0.5)
+                continue
+            self.raw_status = bytes(raw).ljust(64, b"\x00")
+            self.status_packet = self._transform_status(raw)
+
+        self.initialize_model()
+        print("done")
+
+    def initialize_status(self, packet):
+        super().initialize_status(packet)
+        self.bsl_minor = packet[22] & 0x0f
+        status = self.raw_status if self.raw_status else bytes(packet).ljust(64, b"\x00")
+        mode, selected = select_preset_trim(
+            self.model.magic, self.trim_frequency, self.bsl_version,
+            self.bsl_minor, status)
+        if mode == "preset":
+            self.trim_frequency, self.trim_value, self.trim_divider = selected
+        elif mode == "error":
+            raise StcProtocolException(
+                "unsupported IRC frequency for USB HID preset trim; "
+                "omit -t to keep the current frequency or choose a "
+                "model-preset frequency")
+        else:
+            frequency, = struct.unpack(">I", status[1:5])
+            if frequency in (0, 0xffffffff):
+                raise StcProtocolException(
+                    "uncalibrated, please provide a trim value")
+            self.trim_frequency = frequency
+            self.trim_value = (status[5], status[6])
+            self.trim_divider = status[7] or 1
+
+    def handshake(self):
+        print("Initializing: ", end="")
+        sys.stdout.flush()
+
+        self.write_packet(bytes([0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+                                 0x00, 0x80]))
+        response = self.read_packet()
+        if len(response) != 1 or response[0] != 0x01:
+            raise StcProtocolException("incorrect magic in handshake packet")
+        time.sleep(0.01)
+
+        self.write_packet(bytes([0x05, 0x00, 0x00, 0x5a, 0xa5]))
+        response = self.read_packet()
+        if len(response) == 2:
+            if response[0] == 0x0f:
+                raise StcProtocolException("MCU is locked")
+            if response[0] == 0x0e:
+                raise StcProtocolException(
+                    "MCU rejected handshake (key error)")
+        if len(response) < 1 or response[0] != 0x05:
+            raise StcProtocolException("incorrect magic in handshake packet")
+        time.sleep(0.01)
+        print("done")
+
+    def _old_erase_bsl(self):
+        return (self.bsl_version < 0x73 or
+                (self.bsl_version == 0x73 and self.bsl_minor < 0x0d) or
+                (self.bsl_version == 0x74 and self.bsl_minor < 3))
+
+    def _extra_erase_blocks(self, size, reference):
+        if size <= reference:
+            return 0
+        return ((size - reference) + 0x1ff) >> 9
+
+    def erase_flash(self, erase_size, flash_size):
+        print("Erasing flash: ", end="")
+        sys.stdout.flush()
+
+        size = len(self.code_data) if self.code_data is not None else erase_size
+        arg1 = 0
+        arg2 = 0
+        if self._old_erase_bsl():
+            extra = self._extra_erase_blocks(size, self.model.code)
+            arg1 = extra & 0xff
+        else:
+            category = category_for_magic(self.model.magic)
+            if category in (0x4c, 0x59):
+                if self.code_data is not None:
+                    leading_ff = (len(self.code_data) -
+                                  len(self.code_data.lstrip(b"\xff")))
+                else:
+                    leading_ff = 0
+                pages = (leading_ff & 0xfffe00) >> 8
+                arg1 = (pages >> 8) & 0xff
+                arg2 = pages & 0xff
+            else:
+                if len(self.status_packet) > 16:
+                    code_ref = (self.status_packet[16] & 0xfe) * 0x100
+                else:
+                    code_ref = self.model.code
+                extra = self._extra_erase_blocks(size, code_ref)
+                arg1 = extra & 0xff
+
+        packet = bytes([0x03, arg1, arg2, 0x5a, 0xa5])
+        self.write_packet(packet)
+        response = self.read_packet(self.ERASE_TIMEOUT_MS)
+        if len(response) != 8 or response[0] != 0x03:
+            raise StcProtocolException("incorrect magic in erase packet")
+        self.uid = response[1:8]
+        print("done")
+
+    def program_flash(self, data):
+        for offset in range(0, len(data), self.PROGRAM_BLOCKSIZE):
+            block = data[offset:offset + self.PROGRAM_BLOCKSIZE]
+            if len(block) < self.PROGRAM_BLOCKSIZE:
+                block += b"\xff" * (self.PROGRAM_BLOCKSIZE - len(block))
+
+            command = 0x22
+            if offset == 0:
+                command |= 0x20
+            else:
+                command &= ~0x20
+            if offset < 0x10000:
+                command |= 0x10
+            else:
+                command &= ~0x10
+
+            if all(b == 0xff for b in block):
+                self.progress_cb(offset, self.PROGRAM_BLOCKSIZE, len(data))
+                continue
+
+            if self.bsl_version >= 0x75:
+                header = bytes([command,
+                                (offset >> 8) & 0xff, offset & 0xff,
+                                (offset >> 24) & 0xff,
+                                (offset >> 16) & 0xff])
+            else:
+                header = bytes([command,
+                                (offset >> 8) & 0xff, offset & 0xff,
+                                0x5a, 0xa5])
+            self.write_packet(header + bytes(block))
+            response = self.read_packet()
+            if (len(response) != 2 or
+                    response[0] != (command & 0x0f) or
+                    response[1] != 0x54):
+                raise StcProtocolException(
+                    "incorrect magic in write packet")
+            self.progress_cb(offset, self.PROGRAM_BLOCKSIZE, len(data))
+        self.progress_cb(len(data), self.PROGRAM_BLOCKSIZE, len(data))
+
+    def program_options(self):
+        print("Setting options: ", end="")
+        sys.stdout.flush()
+
+        packet = bytes([0x04, 0x00, 0x00, 0x5a, 0xa5])
+        packet += self.build_options()
+        self.write_packet(packet)
+        response = self.read_packet()
+        if (len(response) < 2 or response[0] != 0x04 or
+                response[1] != 0x54):
+            raise StcProtocolException("incorrect magic in option packet")
+        print("done")
+
+        if self.uid:
+            print("Target UID: %s" % Utils.hexstr(self.uid))
+
+    def disconnect(self):
+        if self.dev is not None:
+            try:
+                self.write_packet(bytes([0xff]))
+                time.sleep(0.05)
+            except Exception:
+                pass
+            self._close_device()
+        print("Disconnected!")

@@ -3,8 +3,11 @@ Installation
 
 stcgal requires Python 3.5 (or later), pyserial 3.0 or later and
 TQDM 4.0.0 or later. USB support is optional and requires pyusb
-1.0.0b2 or later. You can run stcgal directly with the included
-```stcgal.py``` script if the dependencies are already installed.
+1.0.0b2 or later; for the STC8/STC32 USB-HID protocol (```usb8```) the
+hidapi Python module is recommended (pyusb interrupt transfers are used
+as a fallback when hidapi is not installed). You can run stcgal
+directly with the included ```stcgal.py``` script if the dependencies
+are already installed.
 
 There are several options for permanent installation:
 

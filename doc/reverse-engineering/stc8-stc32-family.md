@@ -295,6 +295,12 @@ category 分三类分支：
 
 ## 6. 握手、擦除、烧写与 STC32 线性地址
 
+> USB-HID（STC USB Writer，VID:PID `34bf:1001`）的独立流程、状态包
+> 重排与预置 trim 表见 [`stc8-usb-hid-protocol.md`](stc8-usb-hid-protocol.md)。
+> 下面描述的是 UART / USB-CDC 通用路径；USB-HID 使用 128 字节烧写块、
+> 无动态校准，且烧写命令位为 `32/12/02`。
+
+
 * 握手：STC8/STC32 默认类别 BSL>=0x72 发送 `05 00 00 5a a5`；响应类型
   `05`，低 4 位匹配。
 * 擦除：`03 <blocks_hi> 00 5a a5`。参考代码区大小在旧 BSL 取型号表
@@ -328,7 +334,8 @@ category 分三类分支：
 ## 7. 当前实现位置
 
 * `stcgal/stc8meta.py`：v6.96S 的 387 个目标型号 `MODEL_FLAGS`、所有选项
-  描述符表、category/布局/状态布局/flash base 辅助函数。
+  描述符表、category/布局/状态布局/flash base 辅助函数，以及 USB-HID
+  预置 trim 表 T1..T5 与 `select_preset_trim`。
 * `stcgal/models.py`：补全缺失的 AI8/AI32/STC32/STC8051U/AI8051U 型号。
 * `stcgal/options.py`：`Stc8xOption` 通用描述符驱动选项类与官方
   `FUN_0044a090` 三分支 payload builder；`Stc8h8k64uOption` 为其兼容包装。
@@ -336,6 +343,9 @@ category 分三类分支：
   * `Stc8Protocol` 使用 branch1 选项和 `FUN_0043ed40` 校准；
   * `Stc8dProtocol`/`Stc8gProtocol` 使用 branch3 选项、BSL 相关的
     `FUN_0043f210`/`FUN_0043f730` 校准及 category 特殊处理；
+  * `StcUsb8Protocol` 实现 VID:PID `34bf:1001` 的 USB-HID ISP：
+    64 字节 HID 报告上的 46 b9 帧、状态包选项字节重排、预置 trim、
+    命令 `00/01/05/03/32-12-02/04/ff`、128 字节块及 BSL>=0x75 头；
   * BSL>=0x75 烧写头、STC8 无 0x07 finish、更新自动协议匹配 AI8/AI32/
     STC8051U/AI8051U/STC8C 等。
 * `stcgal/ihex.py`、`stcgal/frontend.py`：Intel HEX 线性基址保留和 STC32
@@ -345,10 +355,11 @@ category 分三类分支：
 
 ## 8. 已知边界/未实现
 
-* 官方 GUI 的 `dc==6/8`（USB/HID/仿真工具模式）分支和 USB-HID ISP 传输
-  未在 stcgal 中实现；当前按 UART `dc=1` 处理，因此 SWD-ICE 使能位在
-  payload[34] 会被官方同样的 `|0x20` 强制；`program_options` 仍按 UART
-  路径发送。
+* 官方 GUI 的 `dc==6/8` 仿真/工具模式分支未实现；UART 路径按 `dc=1`
+  处理，因此 SWD-ICE 使能位在 payload[34] 会被官方同样的 `|0x20` 强制。
+  内置 USB-HID ISP（`34bf:1001`）已通过 `-P usb8` 实现，见
+  [`stc8-usb-hid-protocol.md`](stc8-usb-hid-protocol.md)；USB-CDC 复合
+  HID 的 `0x5a` 分段协议和 `usbscan` 下载器驱动路径未实现。
 * 用户密钥/口令（`07` 包及 payload[22] 密钥内容）未实现；保留 payload
   中与口令保护相关的 bit 状态。
 * 状态包的 Group C 中 opt4/opt5（SWD-ICE/COM-ICE/disable EEPROM）在官方

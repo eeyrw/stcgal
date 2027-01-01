@@ -1,65 +1,93 @@
-文档说明 Explanation
-------------------------
-此文档翻译自MODELS.md
+支持的 MCU 型号
+================
 
-This document was translated from MODELS.md
+stcgal 实现了 STC 89/90/10/11/12/15/8/32 系列以及 AI8/AI32/AI8051U/
+STC8051U 等别名的 ISP 协议。
 
-最后修改时间：2020年6月8日
+STC8 / STC32 系列支持范围
+-------------------------
 
-Last modified time: June 8, 2020
+`stcgal/stc8meta.py` 中的型号数据库和选项元数据提取自官方
+`STC-ISP v6.96S`（`0x004fe410` 型号表共 387 条记录，magic 互不重复）。
+`stc8` / `stc8d` / `stc8g` 协议支持以下系列：
 
-支持的MCU型号
-====================
+* STC8A、STC8F、STC8C、STC8G、STC8H、STC8S 以及 AI8A/AI8C/AI8G/AI8H/AI8S
+* STC32G、STC32F、STC32CL 以及 AI32G/AI32F/AI32CL
+* STC8051U-34K、AI8051U-34K 及相关别名
+* STC32G144K246（`0xf8d1`，总 Flash 251904 字节）
+* 带工厂 `STC USB Writer` 引导程序的 STC8/STC32 硬件 USB-HID ISP
+  （`-P usb8`，VID:PID `34bf:1001`），包括 STC8H8K64U、STC8H2K*U、
+  STC32G12K128、STC32G144K246 等
 
-stcgal理论上完全支持STC 89/90/10/11/12/15/8/32系列MCU。
+选项描述符表、状态包布局、LVD/EEPROM/ICE/WTST/CPU 模式语义、USB
+预置 trim 表和 MCS-251 Intel HEX 地址映射均来自同一官方程序。详见
+[`../reverse-engineering/stc8-stc32-family.md`](../reverse-engineering/stc8-stc32-family.md)。
 
-到目前为止，stcgal已使用以下MCU模型进行了测试：
+早期经过测试的型号
+------------------
 
-89/90系列
-* STC89C52RC (BSL 版本: 4.3C/6.6C)
-* STC89C54RD+ (BSL 版本: 4.3C)
-* STC90C52RC (BSL 版本: 4.3C)
-* STC90C58RD+ (BSL 版本: 4.3C)
+以下型号在早期 stcgal 版本中通过轨迹或硬件测试。欢迎提供兼容性报告
+（不论成功还是失败）。
 
-STC12C系列
-* STC12C2052 (BSL 版本: 5.8D)
-* STC12C2052AD (BSL 版本: 5.8D)
-* STC12C5608AD (BSL 版本: 6.0G)
-* STC12C5A16S2 (BSL 版本: 6.2I)
-* STC12C5A60S2 (BSL 版本: 6.2I/7.1I)
-* STC12C5204AD (BSL 版本: 6.6H)
+STC89/90 系列
 
-10/11系列价格
-* STC10F04XE (BSL 版本: 6.5J)
-* STC11F02E (BSL 版本: 6.5K)
-* STC11F08XE (BSL 版本: 6.5M)
+* STC89C52RC（BSL 4.3C/6.6C）
+* STC89C54RD+（BSL 4.3C）
+* STC90C52RC（BSL 4.3C）
+* STC90C58RD+（BSL 4.3C）
 
-STC15系列
-* STC15F104E (BSL 版本: 6.7Q)
-* STC15F204EA (BSL 版本: 6.7R)
-* STC15L104W (BSL 版本: 7.1.4Q)
-* STC15F104W (BSL 版本: 7.1.4Q)
-* IAP15F2K61S2 (BSL 版本: 7.1.4S)
-* STC15L2K16S2 (BSL 版本: 7.2.4S)
-* IAP15L2K61S2 (BSL 版本: 7.2.5S)
-* STC15W408AS (BSL 版本: 7.2.4T 和 7.2.5T)
-* STC15W4K56S4 (BSL 版本: 7.3.4T 和 7.3.7T, UART and USB mode)
+STC10/11 系列
 
-STC8系列
-* STC8A8K64S4A12 (BSL 版本: 7.3.9U 和 7.3.12U)
-* STC8F2K08S2 (BSL 版本: 7.3.10U)
-* STC8A8K64D4 (BSL 版本: 7.4.2U)
-* STC8G1K08A-8PIN (BSL 版本: 7.3.12U)
-* STC8G1K08-20/16PIN (BSL 版本: 7.3.12U)
-* STC8G1K17-20/16PIN (BSL 版本: 7.3.12U)
-* STC8G2K64S4 (BSL 版本: 7.3.11U)
-* STC8H1K08 (BSL 版本: 7.3.12U)
-* STC8H3K64S2 (BSL 版本: 7.4.1U)
-* STC8H3K64S4 (BSL 版本: 7.4.1U)
-* STC8H4K64TL (BSL 版本: 7.4.3U)
-* STC8H8K64U (BSL 版本: 7.4.4U)
+* STC10F04XE（BSL 6.5J）
+* STC11F02E（BSL 6.5K）
+* STC11F08XE（BSL 6.5M）
 
-STC32系列
-* STC32G12K128-Beta (BSL 版本: 7.4.4U)
+STC12 系列
 
-欢迎提供兼容性报告，无论是负面的还是正面的。
+* STC12C2052（BSL 5.8D）
+* STC12C2052AD（BSL 5.8D）
+* STC12C5608AD（BSL 6.0G）
+* STC12C5A16S2（BSL 6.2I）
+* STC12C5A60S2（BSL 6.2I/7.1I）
+* STC12C5204AD（BSL 6.6H）
+
+STC15 系列
+
+* STC15F104E（BSL 6.7Q）
+* STC15F204EA（BSL 6.7R）
+* STC15L104W（BSL 7.1.4Q）
+* STC15F104W（BSL 7.1.4Q/7.2.5Q）
+* IAP15F2K61S2（BSL 7.1.4S）
+* STC15L2K16S2（BSL 7.2.4S）
+* IAP15L2K61S2（BSL 7.2.5S）
+* STC15W408AS（BSL 7.2.4T/7.2.5T）
+* STC15W4K56S4（BSL 7.3.4T/7.3.7T，UART 与 USB 模式）
+
+STC8 系列
+
+* STC8A8K64S4A12（BSL 7.3.9U/7.3.12U）
+* STC8F2K08S2（BSL 7.3.10U）
+* STC8A8K64D4（BSL 7.4.2U）
+* STC8G1K08A-8PIN（BSL 7.3.12U）
+* STC8G1K08-20/16PIN（BSL 7.3.12U）
+* STC8G1K17-20/16PIN（BSL 7.3.12U）
+* STC8G2K64S4（BSL 7.3.11U）
+* STC8H1K08（BSL 7.3.12U）
+* STC8H1K17T（BSL 7.4.5U）
+* STC8H3K64S2（BSL 7.4.1U）
+* STC8H3K64S4（BSL 7.4.1U）
+* STC8H4K64TL（BSL 7.4.3U）
+* STC8H8K64U（BSL 7.4.4U，UART 与 USB HID 模式）
+
+STC32 系列
+
+* STC32G12K128-Beta（BSL 7.4.4U）
+
+说明
+----
+
+* 较新的 STC8/STC32 支持通过官方反编译逻辑和线格式测试验证，测试套件
+  不依赖实体硬件。
+* 部分较老或小容量型号可能需要降低传输波特率（`-b 19200`）或握手波特率
+  （`-l 1200`）。
+* 所有系列均未实现用户密钥/口令烧写。

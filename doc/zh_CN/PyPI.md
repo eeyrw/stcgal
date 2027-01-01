@@ -1,22 +1,31 @@
-文档说明 Explanation
-------------------------
-此文档翻译自PyPI.md
+stcgal - STC MCU ISP 下载工具
+=============================
 
-This document was translated from PyPI.md
+stcgal 是面向 STC 8051/MCS-251 兼容单片机的轻量命令行在系统编程（ISP）
+工具，可作为 STC 官方 Windows `STC-ISP` 图形界面的开源替代品，适合
+交互使用和自动化脚本。
 
-最后修改时间：2020年6月8日
+功能：
 
-Last modified time: June 8, 2020
+* 支持 STC 89/90/10/11/12/15/8/32 以及 AI8/AI32/AI8051U/STC8051U 系列
+* 支持 UART（自动协议检测）、USB-CDC（`usb15`）和硬件 USB-HID ISP
+  （`usb8`，STC USB Writer，VID:PID `34bf:1001`）
+* 来自 STC-ISP v6.96S 的完整 STC8/STC32 型号与选项元数据
+* 支持 BIN 和 Intel HEX 烧写代码 Flash/EEPROM，包括 MCS-251 线性
+  地址格式的 STC32 HEX
+* 读取/写入硬件选项（`-o`）、校准 RC 频率（`-t`）、读取 UID，支持
+  DTR/RTS 或自定义命令自动断电复位
+* USB-HID 优先使用 hidapi（`stcgal[hid]` / `stcgal[usb]`），同时支持
+  pyusb 回退
 
-stcgal - 用于STC MCU的ISP闪存工具
-===============================
+快速开始：
 
-stcgal是用于[STC MCU Ltd](http://stcmcu.com/)的命令行闪存编程工具。 兼容8051微控制器。
+```sh
+pip3 install stcgal
+stcgal -p /dev/ttyUSB0 firmware.hex
+stcgal -P usb8 firmware.hex
+```
 
-STC微控制器具有基于UART / USB的引导加载程序（BSL）。 
-它采用系统内编程，即基于数据包的协议通过串行链路刷新代码存储器和IAP存储器。 
-BSL还用于配置各种设备选项。 不幸的是，该协议没有公开记录，STC仅提供（粗略的）Windows GUI应用程序进行编程
+安装、使用、支持型号、常见问题和逆向分析文档请参考项目仓库文档。
 
-stcgal是STC的Windows软件的功能全面的开源替代品。 它支持多种MCU，非常便携，适合自动下载。
-
-[有关更多信息，请参见GitHub页面。](https://github.com/grigorig/stcgal).
+[项目主页](https://github.com/grigorig/stcgal)

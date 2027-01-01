@@ -1,24 +1,66 @@
-文档说明 Explanation
-------------------------
-此文档翻译自INSTALL.md
-
-This document was translated from INSTALL.md
-
-最后修改时间：2020年6月8日
-
-Last modified time: June 8, 2020
-
 安装说明
-============
+========
 
-stcgal需要Python 3.2（或更高版本），pyserial 3.0或更高版本以及TQDM 4.0.0或更高版本。 
-USB支持是可选的，并且需要pyusb 1.0.0b2或更高版本。如果已经安装了依赖项，则可以使用包含的
-```stcgal.py``` 脚本直接运行stcgal。
+stcgal 需要 Python 3.5 或更高版本、`pyserial>=3.0` 和 `tqdm>=4.0.0`。
+USB 支持为可选项：
 
-永久安装有几种选择：
+* `usb15`（STC15W4 USB-CDC BSL）需要 `pyusb>=1.0.0b2`。
+* `usb8`（STC8/STC32 硬件 USB-HID ISP）优先使用 `hidapi>=0.15.0`
+  （`import hid`，兼容 cython-hidapi 或 pyhidapi）；未安装 `hidapi` 时
+  会回退到 `pyusb` 中断端点传输。
 
-* 使用Python3和```pip```。运行```pip3 install stcgal```
-在系统上全局安装最新版本的stcgal。
-这可能需要管理员/ root用户权限才能进行写到系统目录。
+从源码直接运行
+--------------
 
-* 使用setuptools。运行`./setup.py build`来构建，并运行'sudo ./setup.py install`'来安装stcgal。
+如果依赖已经安装，可直接运行仓库中的脚本：
+
+```sh
+./stcgal.py -h
+```
+
+永久安装
+--------
+
+* 使用 pip 安装：
+
+  ```sh
+  pip3 install stcgal
+  ```
+
+  写入系统目录时可能需要管理员/root 权限。
+
+* 安装 USB 额外依赖：
+
+  ```sh
+  pip3 install "stcgal[usb]"   # hidapi + pyusb
+  pip3 install "stcgal[hid]"   # 仅 hidapi
+  ```
+
+* 也可以使用 setuptools 构建安装：
+
+  ```sh
+  ./setup.py build
+  sudo ./setup.py install
+  ```
+
+Linux USB 权限
+--------------
+
+`usb15` 或 `usb8` 的 pyusb 回退路径需要访问 raw USB 设备的权限；
+`usb8` 使用 hidapi/hidraw 时还需要访问 hidraw 节点：
+
+```sh
+echo 'SUBSYSTEM=="usb", ATTR{idVendor}=="34bf", ATTR{idProduct}=="1001", MODE="666"' | sudo tee /etc/udev/rules.d/99-STC-ISP.rules
+echo 'KERNEL=="hidraw*", ATTRS{idVendor}=="34bf", ATTRS{idProduct}=="1001", MODE="666"' | sudo tee -a /etc/udev/rules.d/99-STC-ISP.rules
+sudo udevadm control --reload-rules
+```
+
+开发与测试
+----------
+
+测试套件需要 PyYAML：
+
+```sh
+pip3 install PyYAML
+python3 -m unittest discover -s tests
+```

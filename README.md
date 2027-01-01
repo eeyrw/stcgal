@@ -5,56 +5,112 @@
 stcgal - STC MCU ISP flash tool
 ===============================
 
-stcgal is a command line flash programming tool for [STC MCU Ltd](http://stcmcu.com/).
-8051 compatible microcontrollers.
+stcgal is a command-line in-system programming (ISP) tool for
+[STC MCU Ltd](https://www.stcmcudata.com/) 8051/MCS-251 compatible
+microcontrollers. It is a portable, scriptable replacement for STC's
+Windows-only `STC-ISP` programming GUI.
 
-STC microcontrollers have an UART/USB based boot strap loader (BSL). It
-utilizes a packet-based protocol to flash the code memory and IAP
-memory over a serial link. This is referred to as in-system programming
-(ISP).  The BSL is also used to configure various (fuse-like) device
-options. Unfortunately, this protocol is not publicly documented and
-STC only provide a (crude) Windows GUI application for programming.
-
-stcgal is a full-featured Open Source replacement for STC's Windows
-software; it supports a wide range of MCUs, it is very portable and
-suitable for automation.
+STC microcontrollers contain a factory bootloader (BSL) that speaks a
+packet protocol over UART, USB-CDC or hardware USB-HID. The BSL can erase
+and program code flash/EEPROM, configure fuse-like device options, report
+the factory RC calibration, and update the RC trim. stcgal implements the
+protocols used by the STC89/90/10/11/12/15/8/32 families, including the
+complete STC8/AI8 and STC32/AI32/STC8051U/AI8051U families as described by
+official `STC-ISP v6.96S`.
 
 Features
 --------
 
-* Support for STC 89/90/10/11/12/15/8/32 series
-* UART and USB BSL support
-* Display part info
-* Determine operating frequency
-* Program flash memory
-* Program IAP/EEPROM
-* Set device options
-* Read unique device ID (STC 10/11/12/15/8)
-* Trim RC oscillator frequency (STC 15/8)
-* Automatic power-cycling with DTR toggle or a custom shell command
-* Automatic UART protocol detection
+* Support for STC 89/90/10/11/12/15/8/32 and AI8/AI32/AI8051U/STC8051U
+  series
+* UART, USB-CDC (`usb15`), and hardware USB-HID ISP (`usb8` for the
+  built-in `STC USB Writer`, VID:PID `34bf:1001`)
+* Full STC8/STC32 model database and option descriptor tables extracted
+  from `STC-ISP v6.96S`
+* Display part information, factory clock, BSL version, UID and options
+* Program code flash and EEPROM from BIN or Intel HEX images, including
+  MCS-251 linear-addressed STC32 HEX files
+* Set device options with `-o`, including modern USB/SWD-ICE, EEPROM
+  partition, WTST, CPU mode and user-system-area options
+* Calibrate/trim the internal RC oscillator on STC15/STC8/STC32, or select
+  the factory preset trim table on USB-HID parts
+* Automatic protocol detection over UART
+* Automatic power cycling through DTR/RTS or a custom shell command
 
 Quickstart
 ----------
 
-Install stcgal (might need root/administrator privileges):
-    
-    pip3 install stcgal
+Install stcgal (root/administrator privileges may be required):
 
-Call stcgal and show usage:
+```sh
+pip3 install stcgal
+# Optional: USB-HID support with hidapi (recommended)
+pip3 install "stcgal[usb]"
+```
 
-    stcgal -h
+Show command-line help:
 
-Further information
--------------------
+```sh
+stcgal -h
+```
 
-[Installation](doc/INSTALL.md)
+Identify a connected MCU over UART:
 
-[How to use stcgal](doc/USAGE.md)
+```sh
+stcgal -p /dev/ttyUSB0
+```
 
-[Frequently Asked Questions](doc/FAQ.md)
+Program a firmware image:
 
-[List of tested MCU models](doc/MODELS.md)
+```sh
+stcgal -p /dev/ttyUSB0 firmware.hex
+```
+
+Program an STC8/STC32 device through its hardware USB-HID bootloader:
+
+```sh
+stcgal -P usb8 firmware.hex
+```
+
+Set options or trim the IRC while programming:
+
+```sh
+stcgal -p /dev/ttyUSB0 -t 24000 \
+  -o usb_isp_enabled=false \
+  -o program_eeprom_split=65024 firmware.hex
+```
+
+Documentation
+-------------
+
+* [Installation](doc/INSTALL.md)
+* [Usage guide](doc/USAGE.md)
+* [Frequently asked questions](doc/FAQ.md)
+* [Supported MCU models](doc/MODELS.md)
+* [Reverse-engineering index](doc/reverse-engineering/README.md)
+  * [STC8/STC32 family protocol and options](doc/reverse-engineering/stc8-stc32-family.md)
+  * [STC8/STC32 USB-HID protocol](doc/reverse-engineering/stc8-usb-hid-protocol.md)
+  * [STC8H8K64U options case study](doc/reverse-engineering/stc8h8k64u-options.md)
+* [中文文档](README-zh_CN.md)
+
+Development and tests
+---------------------
+
+Run from a checkout without installing:
+
+```sh
+./stcgal.py -h
+```
+
+Run the test suite (PyYAML is required):
+
+```sh
+pip3 install PyYAML
+python3 -m unittest discover -s tests
+```
+
+The test suite contains scripted protocol traces and wire-format tests for
+the STC8/STC32 UART and USB-HID paths. No physical MCU is required.
 
 License
 -------

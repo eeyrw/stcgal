@@ -49,6 +49,22 @@ class IHEXTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             stcgal.ihex.IHex.read(lines)
 
+    def test_linear_base_and_mapping(self):
+        """Type 04 addresses are kept absolute and can be mapped."""
+        lines = [
+            b":0200000400FFFB",
+            b":040000001122334452",
+            b":0200000400FEFC",
+            b":04001000AABBCCDDDE",
+            b":00000001FF",
+        ]
+        hexfile = stcgal.ihex.IHex.read(lines)
+        self.assertEqual(hexfile.get_mode(), 32)
+        mapped = hexfile.extract_data_mapped(0xFE0000, 0xff)
+        self.assertEqual(mapped[:0x20], bytes([0xff] * 0x10) +
+                         bytes([0xAA, 0xBB, 0xCC, 0xDD]) + bytes([0xff] * 0xC))
+        self.assertEqual(mapped[0x10000:0x10004], bytes([0x11, 0x22, 0x33, 0x44]))
+
     def test_roundtrip(self):
         """Test round-trip through encoder/decoder"""
         bindata = b"12345678"

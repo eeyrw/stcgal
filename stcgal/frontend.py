@@ -40,6 +40,7 @@ from stcgal.protocols import StcAutoProtocol
 from stcgal.protocols import StcProtocolException
 from stcgal.protocols import StcFramingException
 from stcgal.ihex import IHex
+from stcgal.stc8meta import flash_base_for_total
 
 class StcGal:
     """STC ISP flash tool frontend"""
@@ -91,8 +92,15 @@ class StcGal:
             except ValueError as ex:
                 raise NameError("invalid option '%s' (%s)" % (kv[0], ex))
 
-    def load_file_auto(self, fileobj):
-        """Load file with Intel Hex autodetection."""
+    def load_file_auto(self, fileobj, code_image=False):
+        """Load file with Intel Hex autodetection.
+
+        STC32/MCS-251 HEX files may use linear base addresses (0xFF0000 and,
+        for >64 KiB devices, a lower 64 KiB aligned flash window).  Those
+        addresses are mapped to a zero-based flash offset before the normal
+        programming flow; HEX files without type 04 records are treated as
+        zero-based already.
+        """
 
         fname = fileobj.name.lower()
         if (fname.endswith(".hex") or fname.endswith(".ihx") or
@@ -100,7 +108,11 @@ class StcGal:
             try:
                 hexfile = IHex.read(fileobj)
                 self.hexFileType = hexfile.get_mode()
-                binary = hexfile.extract_data()
+                base = 0
+                if (code_image and self.protocol.model.mcs251 and
+                        self.hexFileType == 32):
+                    base = flash_base_for_total(self.protocol.model.total)
+                binary = hexfile.extract_data_mapped(base, 0xff)
                 print("%d bytes (Intel HEX)" %len(binary))
                 return binary
             except ValueError as ex:
@@ -124,44 +136,39 @@ class StcGal:
 
         print("Loading flash: ", end="")
         sys.stdout.flush()
-        bindata = self.load_file_auto(self.opts.code_image)
-        
-        if self.protocol.model.mcs251 and self.hexFileType != 32:
-            print("Invalid input file. MCU is an MCS-251, input file MUST specify a linear", file=sys.stderr)
-            print("base address, i.e. contain a type 04 record. More information at:", file=sys.stderr)
-            print("https://en.wikipedia.org/wiki/Intel_HEX", file=sys.stderr)
-        else:
-            # warn if it overflows
-            if len(bindata) > code_size:
-                print("WARNING: code_image overflows into eeprom segment!", file=sys.stderr)
-            if len(bindata) > (code_size + ee_size):
-                print("WARNING: code_image truncated!", file=sys.stderr)
-                bindata = bindata[0:code_size + ee_size]
+        bindata = self.load_file_auto(self.opts.code_image, code_image=True)
 
-            # add eeprom data if supplied
-            if self.opts.eeprom_image:
-                print("Loading EEPROM: ", end="")
-                sys.stdout.flush()
-                eedata = self.load_file_auto(self.opts.eeprom_image)
-                if len(eedata) > ee_size:
-                    print("WARNING: eeprom_image truncated!", file=sys.stderr)
-                    eedata = eedata[0:ee_size]
-                if len(bindata) < code_size:
-                    bindata += bytes([0xff] * (code_size - len(bindata)))
-                elif len(bindata) > code_size:
-                    print("WARNING: eeprom_image overlaps code_image!", file=sys.stderr)
-                    bindata = bindata[0:code_size]
-                bindata += eedata
+        # warn if it overflows
+        if len(bindata) > code_size:
+            print("WARNING: code_image overflows into eeprom segment!", file=sys.stderr)
+        if len(bindata) > (code_size + ee_size):
+            print("WARNING: code_image truncated!", file=sys.stderr)
+            bindata = bindata[0:code_size + ee_size]
 
-            # pad to 512 byte boundary
-            if len(bindata) % 512:
-                bindata += b'\xff' * (512 - len(bindata) % 512)
+        # add eeprom data if supplied
+        if self.opts.eeprom_image:
+            print("Loading EEPROM: ", end="")
+            sys.stdout.flush()
+            eedata = self.load_file_auto(self.opts.eeprom_image)
+            if len(eedata) > ee_size:
+                print("WARNING: eeprom_image truncated!", file=sys.stderr)
+                eedata = eedata[0:ee_size]
+            if len(bindata) < code_size:
+                bindata += bytes([0xff] * (code_size - len(bindata)))
+            elif len(bindata) > code_size:
+                print("WARNING: eeprom_image overlaps code_image!", file=sys.stderr)
+                bindata = bindata[0:code_size]
+            bindata += eedata
 
-            self.protocol.handshake()
-            self.protocol.erase_flash(len(bindata), code_size)
-            self.protocol.program_flash(bindata)
-            self.protocol.program_options()
-        
+        # pad to 512 byte boundary
+        if len(bindata) % 512:
+            bindata += b'\xff' * (512 - len(bindata) % 512)
+
+        self.protocol.handshake()
+        self.protocol.erase_flash(len(bindata), code_size)
+        self.protocol.program_flash(bindata)
+        self.protocol.program_options()
+
         self.protocol.disconnect()
 
     def erase_mcu(self):

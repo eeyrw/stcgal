@@ -13,6 +13,7 @@ class IHex:
     def read(cls, lines):
         """Read Intel HEX data from string or lines"""
         ihex = cls()
+        base = 0
 
         for line in lines:
             line = line.strip()
@@ -21,14 +22,15 @@ class IHex:
 
             t, a, d = ihex.parse_line(line)
             if t == 0x00:
-                ihex.insert_data(a, d)
+                ihex.insert_data(base + a, d)
 
             elif t == 0x01:
                 break  # Should we check for garbage after this?
 
             elif t == 0x02:
                 ihex.set_mode(16)
-                ihex.linearBaseAddress = struct.unpack(">H", d[0:2])[0] << 4
+                base = struct.unpack(">H", d[0:2])[0] << 4
+                ihex.linearBaseAddress = base
 
             elif t == 0x03:
                 ihex.set_mode(16)
@@ -38,7 +40,8 @@ class IHex:
 
             elif t == 0x04:
                 ihex.set_mode(32)
-                ihex.linearBaseAddress = struct.unpack(">H", d[0:2])[0] << 16
+                base = struct.unpack(">H", d[0:2])[0] << 16
+                ihex.linearBaseAddress = base
 
             elif t == 0x05:
                 ihex.set_mode(32)
@@ -69,6 +72,35 @@ class IHex:
         if row_bytes < 1 or row_bytes > 0xff:
             raise ValueError("Value out of range: (%r)" % row_bytes)
         self.row_bytes = row_bytes
+
+    def extract_data_mapped(self, base=0, fill=0xff):
+        """Extract data with absolute/linear addresses mapped to ``base``.
+
+        Bytes not present in the HEX file are filled with ``fill`` (the
+        erased flash value by default).  This is used for STC32/MCS-251
+        images whose linear addresses are based at 0xFF0000 (or a lower
+        aligned flash window for >64 KiB devices).
+        """
+        if not self.areas:
+            return b""
+        mapped = []
+        for addr, data in self.areas.items():
+            if base:
+                off = addr - base
+                if off < 0:
+                    # An address outside the selected flash window should
+                    # not be silently placed at a negative offset.
+                    continue
+            else:
+                off = addr
+            mapped.append((off, data))
+        if not mapped:
+            return b""
+        size = max(off + len(data) for off, data in mapped)
+        result = bytearray([fill]) * size
+        for off, data in sorted(mapped, key=lambda item: item[0]):
+            result[off:off + len(data)] = data
+        return bytes(result)
 
     def extract_data(self, start=None, end=None):
         """Extract binary data"""

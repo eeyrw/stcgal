@@ -268,9 +268,15 @@ FFFFFF00FFFF00FFFFFFFFFFFFFFFFFFFFFFFFFFFFFF00FF01518000 5D0201 FF FD FF FF FF 8
 
 * `stcgal/options.py`: 新增 `Stc8h8k64uOption`，内部维护 19 字节 STC-ISP
   内部选项数组 `opt[0..18]`，从状态包解码，并实现官方描述符对应的 getter/setter。
+> 后续已将选项/协议实现通用化到整个 STC8/STC32 系列；本文件的
+> `Stc8h8k64uOption` 保留为兼容包装，底层由 `Stc8xOption` 按 category
+> 描述符表驱动。完整系列记录见
+> [`stc8-stc32-family.md`](stc8-stc32-family.md)。
+
 * `stcgal/protocols.py`:
-  * `Stc8Protocol.initialize_options()`：当 `model.magic == 0xf784` 时使用
-    `Stc8h8k64uOption(status_packet)`。
+  * `Stc8Protocol.initialize_options()`：当
+    `layout_for_magic(self.model.magic)` 存在时构造 `Stc8xOption`（包含
+    STC8H8K64U）。
   * `Stc8Protocol.build_options_stc8h8k64u()`：逐行移植官方
     `FUN_0044a090` 的 STC8H8K64U 分支；`Stc8Protocol.build_options()` 和
     `Stc8dProtocol.build_options()` 在检测到该选项类型时调用它。

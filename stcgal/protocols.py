@@ -36,6 +36,8 @@ from stcgal.options import Stc15Option
 from stcgal.options import Stc15AOption
 from stcgal.options import Stc8Option
 from stcgal.options import Stc8h8k64uOption
+from stcgal.options import Stc8xOption
+from stcgal.stc8meta import layout_for_magic, flags_for_magic, category_for_magic
 from abc import ABC
 from abc import abstractmethod
 import functools
@@ -399,11 +401,20 @@ class StcAutoProtocol(StcBaseProtocol):
                              ("stc12", r"(STC|IAP)(10|11|12)\D"),
                              ("stc15a", r"(STC|IAP)15[FL][012]0\d(E|EA|)$"),
                              ("stc15", r"(STC|IAP|IRC)15\D"),
-                             ("stc8g", r"STC8H1K\d\d$"),
-                             ("stc8g", r"STC8G"),
+                             ("stc8g", r"STC8H1K\d\d(T)?$"),
                              ("stc8d", r"STC8H"),
+                             ("stc8g", r"STC8G"),
+                             ("stc8d", r"AI8H1K\d\d(T)?$"),
                              ("stc8d", r"AI8H"),
+                             ("stc8g", r"AI8G"),
+                             ("stc8d", r"STC8C"),
+                             ("stc8d", r"AI8C"),
+                             ("stc8d", r"AI8A"),
+                             ("stc8d", r"AI8S"),
                              ("stc8d", r"STC32"),
+                             ("stc8d", r"AI32"),
+                             ("stc8d", r"STC8051U"),
+                             ("stc8d", r"AI8051U"),
                              ("stc8d", r"STC8A8K\d\dD\d"),
                              ("stc8", r"STC8\D")]
 
@@ -1764,10 +1775,19 @@ class Stc15Protocol(Stc15AProtocol):
         """Program the MCU's flash memory."""
 
         for i in range(0, len(data), self.PROGRAM_BLOCKSIZE):
-            packet = bytes([0x22]) if i == 0 else bytes([0x02])
-            packet += struct.pack(">H", i)
-            if self.bsl_version >= 0x72:
+            command = 0x22 if i == 0 else 0x02
+            if self.bsl_version >= 0x75:
+                # FUN_00441c90 BSL>=0x75 32-bit address header:
+                # [cmd, addr[15:8], addr[7:0], addr[31:24], addr[23:16]]
+                packet = bytes([command, (i >> 8) & 0xff, i & 0xff,
+                                (i >> 24) & 0xff, (i >> 16) & 0xff])
+            elif self.bsl_version >= 0x72:
+                packet = bytes([command])
+                packet += struct.pack(">H", i)
                 packet += bytes([0x5a, 0xa5])
+            else:
+                packet = bytes([command])
+                packet += struct.pack(">H", i)
             packet += data[i:i+self.PROGRAM_BLOCKSIZE]
             while len(packet) < self.PROGRAM_BLOCKSIZE + 3: packet += b"\x00"
             self.write_packet(packet)
@@ -2000,6 +2020,10 @@ class StcUsb15Protocol(Stc15Protocol):
 class Stc8Protocol(Stc15Protocol):
     """Protocol handler for STC8 series"""
 
+    # FUN_00441c90 in STC-ISP v6.96S ends after data blocks; the legacy
+    # 0x07 write-finish packet is only used by older protocol handlers.
+    SEND_WRITE_FINISH = False
+
     def __init__(self, port, handshake, baud, trim):
         Stc15Protocol.__init__(self, port, handshake, baud, trim)
         self.trim_divider = None
@@ -2012,10 +2036,11 @@ class Stc8Protocol(Stc15Protocol):
             raise StcProtocolException("invalid options in status packet")
 
         # create option state
-        if self.model.magic in (0xf784, 0x7784):
-            # STC8H8K64U: option layout confirmed from STC-ISP v6.96S
-            # (descriptor table category 0x3d and builder FUN_0044a090)
-            self.options = Stc8h8k64uOption(status_packet)
+        if layout_for_magic(self.model.magic):
+            self.options = Stc8xOption(
+                status_packet, self.model.magic,
+                bsl_version=getattr(self, "bsl_version", 0x74),
+                model=self.model)
         else:
             self.options = Stc8Option(status_packet[9:12] + status_packet[15:17])
         self.options.print()
@@ -2058,73 +2083,111 @@ class Stc8Protocol(Stc15Protocol):
         super().set_option(name, value)
 
     def calibrate(self):
-        """Calibrate selected user frequency frequency and switch to selected baudrate."""
+        """Calibrate user clock and switch baudrate (FUN_0043ed40).
 
-        # handle uncalibrated chips
+        The classic STC8A/STC8F families (categories 0x2d..0x34) use a
+        2-count coarse round followed by the 3-trim x 4-subrange refinement.
+        """
         if self.mcu_clock_hz == 0 and self.trim_frequency <= 0:
             raise StcProtocolException("uncalibrated, please provide a trim value")
 
-        # determine target counter
         user_speed = self.trim_frequency
-        if user_speed <= 0: user_speed = self.mcu_clock_hz
-        target_user_count = round(user_speed / (self.baud_handshake/2))
+        if user_speed <= 0:
+            user_speed = self.mcu_clock_hz
+        target = int(round(user_speed))
+        category = category_for_magic(self.model.magic)
 
-        # calibration, round 1
-        print("Trimming frequency: ", end="")
+        print("Target frequency: ", end="")
         sys.stdout.flush()
-        packet = bytes([0x00])
-        packet += struct.pack(">B", 12)
-        packet += bytes([0x00, 0x00, 23*1, 0x00, 23*2, 0x00])
-        packet += bytes([23*3, 0x00, 23*4, 0x00, 23*5, 0x00])
-        packet += bytes([23*6, 0x00, 23*7, 0x00, 23*8, 0x00])
-        packet += bytes([23*9, 0x00, 23*10, 0x00, 255, 0x00])
+        packet = bytes([0x00, 0x02, 0x00, 0x00, 0x80, 0x00])
         self.write_packet(packet)
         self.pulse(b"\xfe", timeout=1.0)
         response = self.read_packet()
-        if len(response) < 2 or response[0] != 0x00:
+        if len(response) < 6 or response[0] != 0x00:
             raise StcProtocolException("incorrect magic in handshake packet")
+        raw = struct.unpack(">2H", response[2:6])
+        freqs = [int((count * self.baud_handshake) // 2) for count in raw]
 
-        # select ranges and trim values
-        for divider in (1, 2, 3, 4, 5):
-            user_trim = self.choose_range(packet, response, target_user_count * divider)
-            if user_trim is not None:
-                self.trim_divider = divider
+        double_counts = False
+        if category in (0x33, 0x34) and freqs[1] < 18000000:
+            freqs = [value * 2 for value in freqs]
+            double_counts = True
+
+        low, high = freqs[0], freqs[1]
+        divider = 1
+        scaled_target = target
+        while low > scaled_target and divider < 0x40:
+            divider += 1
+            scaled_target += target
+
+        center = 0
+        if low <= scaled_target:
+            if high > low:
+                step = max(1, (high - low) >> 7)
+                center = (scaled_target - low) // step
+                if center > 0xff:
+                    center = 0xff
+        if divider >= 0x10:
+            divider = 0x0f
+        center = max(1, min(0xfe, center))
+
+        attempts = 0
+        while True:
+            packet = bytearray([0x00, 0x0c])
+            for adjust in ((center - 1) & 0xff, center, (center + 1) & 0xff):
+                for trim_range in range(4):
+                    packet += bytes([adjust, trim_range])
+            packet = bytes(packet)
+            self.write_packet(packet)
+            self.pulse(b"\xfe", timeout=1.0)
+            response = self.read_packet()
+            if len(response) < 26 or response[0] != 0x00:
+                raise StcProtocolException("incorrect magic in handshake packet")
+            raw = struct.unpack(">12H", response[2:26])
+            freqs = [int((count * self.baud_handshake) // 2) for count in raw]
+            if double_counts:
+                freqs = [value * 2 for value in freqs]
+            attempts += 1
+            if attempts > 5:
                 break
-        if user_trim is None:
-            raise StcProtocolException("frequency trimming unsuccessful")
+            scaled_target = target * divider
+            if freqs[11] < scaled_target:
+                if center >= 0xfe:
+                    break
+                center += 2
+            elif scaled_target < freqs[0]:
+                if center <= 1:
+                    break
+                center -= 2
+            else:
+                break
+            center = max(1, min(0xfe, center))
 
-        # calibration, round 2
-        packet = bytes([0x00])
-        packet += struct.pack(">B", 12)
-        for i in range(user_trim[0] - 1, user_trim[0] + 2):
-            packet += bytes([i & 0xff, 0x00])
-        for i in range(user_trim[0] - 1, user_trim[0] + 2):
-            packet += bytes([i & 0xff, 0x01])
-        for i in range(user_trim[0] - 1, user_trim[0] + 2):
-            packet += bytes([i & 0xff, 0x02])
-        for i in range(user_trim[0] - 1, user_trim[0] + 2):
-            packet += bytes([i & 0xff, 0x03])
-        self.write_packet(packet)
-        self.pulse(b"\xfe", timeout=1.0)
-        response = self.read_packet()
-        if len(response) < 2 or response[0] != 0x00:
-            raise StcProtocolException("incorrect magic in handshake packet")
+        scaled_target = target * divider
+        best = 0
+        best_diff = abs(freqs[0] - scaled_target)
+        for index, value in enumerate(freqs[1:], 1):
+            diff = abs(value - scaled_target)
+            if diff < best_diff:
+                best, best_diff = index, diff
+        if double_counts and divider < 2:
+            divider = 2
+        self.trim_value = (packet[2 + 2 * best],
+                           packet[3 + 2 * best] & 0x03)
+        self.trim_frequency = freqs[best] // divider
+        self.trim_divider = divider
+        print("Target %.03f MHz" % (target / 1E6))
+        print("Adjusted frequency: %.03f MHz(%.03f%%)" % (
+            self.trim_frequency / 1E6,
+            (self.trim_frequency * 100 / target - 100)))
 
-        # select final values
-        user_trim, user_count = self.choose_trim(packet, response, target_user_count)
-        self.trim_value = user_trim
-        self.trim_frequency = round(user_count * (self.baud_handshake / 2) / self.trim_divider)
-        print("%.03f MHz" % (self.trim_frequency / 1E6))
-
-        # switch to programming frequency
         print("Switching to %d baud: " % self.baud_transfer, end="")
         sys.stdout.flush()
         packet = bytes([0x01, 0x00, 0x00])
         bauds = self.baud_transfer * 4
         packet += struct.pack(">H", round(65536 - 24E6 / bauds))
-        packet += bytes([user_trim[1], user_trim[0]])
-        iap_wait = self.get_iap_delay(24E6)
-        packet += bytes([iap_wait])
+        packet += bytes([self.trim_value[1], self.trim_value[0]])
+        packet += bytes([self.get_iap_delay(24E6)])
         self.write_packet(packet)
         response = self.read_packet()
         if len(response) < 1 or response[0] != 0x01:
@@ -2180,6 +2243,10 @@ class Stc8Protocol(Stc15Protocol):
     def build_options(self):
         """Build a packet of option data from the current configuration."""
 
+        if isinstance(self.options, Stc8xOption):
+            return self.options.build_payload(
+                self.trim_frequency, self.trim_value, self.trim_divider,
+                bsl_version=getattr(self, "bsl_version", 0x74), dc=1)
         if isinstance(self.options, Stc8h8k64uOption):
             return self.build_options_stc8h8k64u()
 
@@ -2207,10 +2274,6 @@ class Stc8Protocol(Stc15Protocol):
 
 class Stc8dProtocol(Stc8Protocol):
     """Protocol handler for STC8A8K64D4 series"""
-
-    # FUN_00441c90 in STC-ISP v6.96S ends directly after the data blocks
-    # (and optional Z records); no 0x07 finish command is sent.
-    SEND_WRITE_FINISH = False
 
     def __init__(self, port, handshake, baud, trim):
         Stc8Protocol.__init__(self, port, handshake, baud, trim)
@@ -2379,18 +2442,30 @@ class Stc8dProtocol(Stc8Protocol):
         """
         target = int(round(user_speed))
         baud = self.baud_handshake
+        category = category_for_magic(self.model.magic)
+        prefix = 0x10 if category == 0x54 else 0x00
+        double_counts = category in (0x55, 0x59)
 
         print("Target frequency: ", end="")
         sys.stdout.flush()
-        packet = bytes([0x00, 0x08])
-        packet += bytes([0x00, 0x00, 0xFF, 0x00])
-        packet += bytes([0x00, 0x10, 0xFF, 0x10])
-        packet += bytes([0x00, 0x20, 0xFF, 0x20])
-        packet += bytes([0x00, 0x30, 0xFF, 0x30])
+        if category == 0x59:
+            packet = bytes([prefix, 0x08,
+                            0x00, 0x00, 0xFF, 0x00,
+                            0x00, 0x10, 0xFF, 0x10,
+                            0x00, 0x20, 0xFF, 0x20,
+                            0x00, 0x20, 0xFF, 0x20])
+        else:
+            packet = bytes([prefix, 0x08,
+                            0x00, 0x00, 0xFF, 0x00,
+                            0x00, 0x10, 0xFF, 0x10,
+                            0x00, 0x20, 0xFF, 0x20,
+                            0x00, 0x30, 0xFF, 0x30])
         response = self._send_calibration_round(packet)
         counts = self._calibration_counts(
             response, 8, "range calibration data missing")
         freqs = [count * baud for count in counts]
+        if double_counts:
+            freqs = [value * 2 for value in freqs]
 
         # Search for a divider whose scaled target falls into one of the
         # measured ranges.  The official tool searches up to 64 and then
@@ -2451,7 +2526,7 @@ class Stc8dProtocol(Stc8Protocol):
 
         attempts = 0
         while True:
-            packet = bytearray([0x00, 0x0c])
+            packet = bytearray([prefix, 0x0c])
             for offset in range(-7, 5):
                 packet += bytes([(center + offset) & 0xff, range_byte])
             packet = bytes(packet)
@@ -2459,6 +2534,8 @@ class Stc8dProtocol(Stc8Protocol):
             counts = self._calibration_counts(
                 response, 12, "trim calibration data missing")
             freqs = [count * baud for count in counts]
+            if double_counts:
+                freqs = [value * 2 for value in freqs]
             attempts += 1
 
             if attempts > 5:
@@ -2570,19 +2647,7 @@ class Stc8dProtocol(Stc8Protocol):
 
     def build_options(self):
         """Build a packet of option data from the current configuration."""
-        if isinstance(self.options, Stc8h8k64uOption):
-            return self.build_options_stc8h8k64u()
-        msr = self.options.get_msr()
-        packet = 40 * bytearray([0xff])
-        packet[3] = 0x00
-        packet[6] = 0x00
-        packet[22] = 0x00
-        packet[24:28] = struct.pack(">I", self.trim_frequency)
-        packet[28:30] = self.trim_value
-        packet[30] = self.trim_divider
-        packet[32] = msr[0]
-        packet[36:40] = msr[1:5]
-        return bytes(packet)
+        return super().build_options()
 
 
 class Stc8gProtocol(Stc8dProtocol):

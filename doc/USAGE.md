@@ -205,11 +205,21 @@ Option key                    | Possible values   | Protocols/Models    | Descri
 ```uart2_pin_mode```          | push-pull/normal  | STC15+              | Output mode of UART2 TX pin
 ```cpu_core_voltage```        | low/mid/high      | STC15W+             | CPU core voltage (low: ~2.7V, mid: ~3.3V, high: ~3.6V)
 ```epwm_open_drain```         | true/false        | STC8                | Use open-drain pin mode for EPWM pins after power-on reset
-```program_eeprom_split```    | 512 - 65024       | STC8A8 w/ 64 KB     | Select split between code flash and EEPROM flash (in 512 byte blocks)
-```usb_isp_enabled```         | true/false        | STC8H8K64U          | Enable USB-ISP mode for next download
-```usb_ice_enabled```         | true/false        | STC8H8K64U          | Use USB port for ICE (false: COM port)
-```usb_auto_calibration```    | true/false        | STC8H8K64U          | Enable USB auto calibration
-```com_ice_port```            | 0...3             | STC8H8K64U          | COM-ICE port selection index
+```program_eeprom_split```    | bytes             | STC8/STC32          | Select code area size; unit depends on model (512 B / 1 KiB / 2 KiB)
+```usb_isp_enabled```         | true/false        | STC8/STC32 with USB | Enable USB-ISP mode for next download
+```usb_ice_enabled```         | true/false        | STC8H/STC32 ICE     | Use USB port for ICE (false: COM port)
+```usb_auto_calibration```    | true/false        | STC8H/STC32 USB     | Enable USB auto calibration
+```com_ice_port```            | 0...3             | STC8H/STC32 ICE     | COM-ICE port selection index
+```swd_ice_enabled```         | true/false        | STC32 with SWD-ICE  | Use SWD port for ICE
+```swd_ice_port```            | 0...3             | STC32 with SWD-ICE  | SWD-ICE port selection index
+```eeprom_disabled```         | true/false        | STC32/STC8A-D4      | Disable EEPROM function
+```cpu_mode```                | 8-bit/32-bit      | STC8051U/AI8051U/STC32G144 | CPU instruction mode
+```wtst_initial_value```      | 0...255           | STC32F               | WTST initial value (0: automatic by frequency)
+```user_system_program_enabled``` | true/false     | STC8051U/STC32G144   | Enable user system program area
+```user_system_program_size```| 0...255           | STC8051U/STC32G144   | User system area size field (STC-ISP combo index)
+```p54_switch_enabled```      | true/false        | STC8H2KxxU           | Switch P5.4 pin to P1.2
+```p10_p11_swap_enabled```    | true/false        | STC8H2KxxU           | Swap P1.0 and P1.1 pins
+```usb_isp_clock_source```    | 0...3             | STC16F / models with option | USB-ISP clock source selection
 
 ### Frequency trimming
 

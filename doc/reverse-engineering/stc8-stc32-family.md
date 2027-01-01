@@ -1,0 +1,360 @@
+# STC8 / STC32 系列协议与配置字（STC-ISP v6.96S）
+
+本文是对 `STC-ISP-v6.96S.exe`（PE 内名称 `AiCube-ISP.exe`）中整个
+STC8/AI8 和 STC32/AI32/STC8051U/AI8051U 系列的协议与硬件配置字逆向
+整理。STC8H8K64U 的逐项选项细节另见
+[`stc8h8k64u-options.md`](stc8h8k64u-options.md)。地址均为 PE32
+ImageBase `0x00400000` 下的 VA；这些段中文件偏移 = VA - `0x400000`。
+
+## 1. 型号表与分类
+
+型号记录位于 VA `0x004fe410`，每条 32 字节：
+
+| 偏移 | 含义 |
+|---|---|
+| +0x00 | flags（dword） |
+| +0x04 | 型号名字符串指针 |
+| +0x08 | u16 magic |
+| +0x0c | code flash 大小 |
+| +0x10 | eeprom 大小 |
+| +0x18 | total flash 大小 |
+
+`stcgal/models.py` 已补齐 v6.96S 中 STC8/STC32/AI8/AI32/AI8051/STC8051U
+的全部缺失型号（共补充 182 条），包括：
+
+* `STC32G144K246` (`0xf8d1`, total/code=251904)
+* `STC32G12K64` (`0xf7e4`), `STC32CL8K64` (`0xf856`)
+* `AI32G*`, `AI32F*`, `AI8051U-34K*`, `STC8051U-34K*`
+* 新增的 `STC8H2K*U`, `STC8H2K16T`, 大量 `AI8H/AI8G/AI8C/AI8A/AI8S` 别名
+* `AI8H8K*U` 与 `STC8H8K*U` 同 layout，仅 magic 不同
+
+`0x004fe410` 表中共有 387 条目标记录，magic 互不重复。`flags` 关键字段：
+
+* `category = (flags >> 15) & 0xff`
+* `flags & 8`：该型号提供用户 EEPROM/代码区划分字节（builder 的 payload[39]）
+* `flags & 0x7f8000`：与 `category * 0x8000` 等价，官方代码大量使用它判断系列
+* `(flags >> 6) & 7` (`1a0`)：协议代次；STC8/STC32 为 3（4 为部分特殊型号）
+* `(flags >> 9) & 7` (`1a4`)：校准/波特率切换格式；STC8/STC32 为 1
+
+所有原始 `magic -> flags` 提取在 `stcgal/stc8meta.py` 的 `MODEL_FLAGS`，
+运行时按 magic 查 category、选项描述符表、状态包布局和 flash 线性基址。
+
+## 2. 类别与选项描述符表
+
+`FUN_004853c0` 根据 `outer+0x75158`（category）返回选项描述符表地址和
+条目数。每条 8 字节：
+
+```
+u16 logical_id; u16 type; u8 opt_index; u8 mask; u8 unknown; u8 flags
+```
+
+`flags`：bit0 = 反相（checkbox/combo），bit1 = 下拉框，bit2 未使用。
+`type` 用于 GUI 读取，常用 `2` = checkbox/combo，`3` = combo/数值，
+`0` = 特殊项。`opt_index == 0xff` 是 PC 侧动作/输入项，不进入 MCU
+payload（例如输入 IRC 频率、填充空白 Flash、自动保留区域、Program OR、
+Trim IRC Mode）。
+
+本系列使用的描述符表见下（表地址见 `stcgal/stc8meta.py` 注释）：
+
+| 类别 | 系列/示例 | 表 VA | 条目 |
+|---|---|---|---|
+| 0x2e..0x30 | STC8F8K/STC8A8K/STC8A4K S4/S2 | `0x519500` | 22 |
+| 0x31,0x32 | STC8F2K S4/S2 | `0x519458` | 21 |
+| 0x33,0x34 | STC8F1K S2/STC8F1K | `0x5193c0` | 19 |
+| 0x35 | STC8C1K / AI8C1K | `0x519338` | 17 |
+| 0x36..0x3c,0x40..0x45,0x50 | STC8S/STC8G/STC8H1K/STC8H3K/STC8C2K/AI8* | `0x5192a0` | 19 |
+| 0x3d | STC8H8KxxU / AI8H8KxxU | `0x5191f8` | 21 |
+| 0x3e,0x3f | STC8G1K / AI8G1K（8/16/20 pin） | `0x519048` | 17 |
+| 0x47..0x4b,0x4d,0x4e,0x51,0x52,0x53,0x55 | STC8A D4、STC8H TL/LCD/TLR/2K/... | `0x5190d0` | 19 |
+| 0x4c,0x4f | STC32G12K128/64、STC32G8K*、STC32CL8K64 | `0x518ec0` | 23 |
+| 0x54 | STC32F12K* / AI32F12K* | `0x518d48` | 24 |
+| 0x56,0x57 | STC8H2KxxU / AI8H2KxxU | `0x518e08` | 23 |
+| 0x58 | STC8051U/AI8051U-34K* | `0x518f78` | 26 |
+| 0x59 | STC32G144K246 | `0x518c78` | 26 |
+
+说明：
+
+* 0x2e..0x34 是 STC8A/STC8F 的旧 STC8 协议布局（branch 1，见 §3）。
+* 0x35 及以上的表共享大部分描述符语义，但每个型号暴露的选项不同：
+  例如 0x3e/0x3f 没有 ICE 选项；0x56/0x57 有 P5.4/P1.2 切换、P1.0/P1.1
+  交换；0x4c/0x4f/0x54/0x58/0x59 有 SWD-ICE 和“禁用 EEPROM”；
+  0x58/0x59 有 CPU 模式（8/32-bit）与用户系统区；0x54 有 WTST 初始值。
+* 逻辑 ID 到实际控件 ID 的映射在 VA `0x555a90`（每项 16 字节，首 dword
+  为控件 ID）。界面 help 文本记录位于文件 `0x123f2c` 起 20 字节步长区域
+  （多段交错，包含中英文短标题和详细说明）。
+
+### 2.1 当前通用选项类
+
+`stcgal/options.py` 的 `Stc8xOption` 由描述符表驱动，内部维护官方 19 字节
+数组 `opt[0..18]`：
+
+* 描述符的 `(idx, mask, flags)` 直接用于 checkbox/combo 读写；checkbox
+  `raw_bit = checked ^ invert`，combo 反相时 `index = raw ^ (mask>>shift)`。
+* 语义修正：
+  * `reset_pin_enabled`：描述符是“RESET pin used as I/O port”，所以选项
+    值 = `not io_checkbox`。旧 STC8A 的 flags 为 `0x04`（不反相），
+    STC8H 的 flags 为 `0x05`（反相），同一代码按描述符自动处理两者差异。
+  * `rstout_por_state`：checkbox 勾选表示上电后输出 LOW。
+  * `low_voltage_threshold`：LVD 描述符反相，UI 0..3（2.0/2.4/2.7/3.0V）
+    对应硬件位 3..0。
+  * `usb_ice_enabled` / `swd_ice_enabled`：反相 checkbox，勾选时对应位为 0。
+  * `p54_switch_enabled` / `p10_p11_swap_enabled`：反相 checkbox。
+  * `user_system_program_enabled`：反相 checkbox。
+* 控件项映射：
+
+| logical id | 选项 | opt 位置/掩码 | 说明 |
+|---|---|---|---|
+| 0x05 | `bsl_pindetect_enabled` | opt14 bit0 (inv) | P3.2&P3.3 低电平检测 |
+| 0x07 | `por_reset_delay` | opt0 bit7 | long/short |
+| 0x09 | `reset_pin_enabled` | opt1 bit4 | 按描述符反相决定 |
+| 0x0b | `low_voltage_reset` | opt1 bit6 (inv) | 低压复位 |
+| 0x0d | `low_voltage_threshold` | opt1 bits1:0 (inv combo) | 0..3 |
+| 0x11 | `watchdog_por_enabled` | opt2 bit5 (inv) | 上电硬件启动 WDT |
+| 0x13 | `watchdog_prescale` | opt2 bits2:0 | 2^(n+1) |
+| 0x15 | `watchdog_stop_idle` | opt2 bit3 (inv) | IDLE 停止计数 |
+| 0x17 | `eeprom_erase_enabled` | opt14 bit1 (inv) | 下次下载擦除 EEPROM |
+| 0x19 | `rstout_por_state` | opt0 bit3 (inv) | 上电后 LOW/HIGH |
+| 0x1b | `uart2_passthrough` | opt0 bit4 | UART1 P3.6/P3.7 直通 |
+| 0x1d | `uart2_pin_mode` | opt0 bit5 | P3.7 推挽/普通 |
+| 0x25 | `clock_gain` | opt0 bit1 | high/low |
+| 0x41 | `uart1_remap` | opt0 bit6 | UART1 重映射 |
+| 0x43 | `epwm_open_drain` | opt0 bit2 | EPWM 开漏 |
+| 0x45 | `program_eeprom_split` | opt3 | 代码区大小（字节），单位随模型 |
+| 0x4a | `usb_ice_enabled` | opt5 bit5 (inv) | USB-ICE |
+| 0x4c | `usb_auto_calibration` | opt5 bit0 | USB 自动校准 |
+| 0x4e | `com_ice_port` | opt5 bits7:6 | COM-ICE 端口 0..3 |
+| 0x50 | `usb_isp_clock_source` | opt13 bits1:0 | USB-ISP 时钟源 |
+| 0x52 | `eeprom_disabled` | opt4 bit0 | 禁用 EEPROM 功能 |
+| 0x5a | `swd_ice_enabled` | opt4 bit5 (inv) | SWD-ICE |
+| 0x5c | `swd_ice_port` | opt4 bits7:6 | SWD-ICE 端口 0..3 |
+| 0x5e | `usb_isp_enabled` | opt14 bit4 | 下次 USB-ISP 模式 |
+| 0x64 | `wtst_initial_value` | opt12 | STC32F WTST 初值；0=自动 |
+| 0x66 | `p54_switch_enabled` | opt0 bit5 (inv) | P5.4 切换为 P1.2 |
+| 0x68 | `p10_p11_swap_enabled` | opt0 bit4 (inv) | P1.0/P1.1 位置交换 |
+| 0x6a | `cpu_mode` | opt2 bit6 | 8-bit / 32-bit |
+| 0x6c | `user_system_program_enabled` | opt1 bit7 (inv) | 用户系统区使能 |
+| 0x6e | `user_system_program_size` | opt11 | 用户系统区大小字段 |
+
+PC 侧描述符（不写入 MCU payload，`Stc8xOption` 不暴露）：
+
+* 0x54 Program OR（opt15 bit7）
+* 0x56 / 0x62 Trim IRC / Trim IRC Mode（opt15 bit5-6）
+* 0x1f / 0x3d Add reset code / Add MCU ID（opt15 bit1）
+* 0x60 Reserved target area to FF automatically（opt15 bit2）
+* 0x00 Input IRC frequency、0x3b Fill data to space area、0x35/0x37
+  Fill EEPROM、0x48 ISP Wait RS485 Time 等（opt_index=255）
+
+内部未暴露的 `opt[10]`、`opt[13]`、`opt[16..18]` 等保持默认/状态反推值，
+写选项时不会意外清零。RS485 辅助字节默认 `opt[16]=0xff`（仅 bit0 由
+status[9] bit2 反推），产生的 payload 1/3/6/7 默认值仍为官方默认。
+
+## 3. 40/41 字节选项 payload（FUN_0044a090）
+
+选项包帧头始终为：
+
+```
+04 00 00 5a a5 + payload
+```
+
+等待响应 `04 54`。`FUN_0044a090` 先把输出缓冲区全部填 `0xff`，然后按
+category 分三类分支：
+
+### 3.1 分支 1：旧 STC8A/STC8F（category 0x2d..0x34）
+
+返回 40 字节：
+
+* payload[1,3,6,7]：RS485 相关字节
+* payload[22]：用户密钥长度（无密钥=0）
+* payload[24..27]：目标/校准后频率大端 u32
+* payload[28..30]：trim adjust / trim range / trim divider
+* payload[32]：`((opt[14]|0xec)^0x02)`，按 RS485 使能清 bit2、按用户
+  密钥标志清 bit3
+* payload[36..39]：`opt[0], opt[1], opt[2], opt[3]`；若 `flags & 8 == 0`
+  则 payload[39] 强制 `0xff`
+* 其余字节保持 `0xff`（payload[21], [23], [31], [33..35] 等）
+
+### 3.2 分支 3：现代 STC8/STC32（category >= 0x35）
+
+返回 40 字节，例外 category 0x58/0x59 返回 41 字节：
+
+* payload[1,3,6,7]：RS485 字节
+* payload[21]：`opt[10]`（默认 0xff，预留）
+* payload[22]：用户密钥长度（无密钥=0）
+* payload[24..27]：校准频率大端 u32
+* payload[28..30]：trim adjust / trim range / trim divider
+* payload[31]：`opt[13]`（USB-ISP 时钟源等）
+* payload[32]：同分支 1 的 `opt[14]` 变换
+* payload[34]：`opt[4] | 0x20`；当 `dc==8` 时清 bit5
+  （`dc` 是官方工具传输/仿真模式，UART 默认 1）
+* payload[35]：`opt[5]`（ICE/USB 自动校准）
+* payload[36]：`opt[0]`
+* payload[37]：`opt[1]`；category 0x3d 且 BSL<0x74 时异或 `0x10`
+  （早期 STC8H8K64U RESET 选项位反相 quirk）
+* payload[38]：`opt[2] | 0x80`；`dc==6` 时改为 `opt[2] & 0x7f`
+* payload[39]：
+  * `flags & 8 == 0` -> `0xff`
+  * category 0x4c -> `0x7f - opt[3]`
+  * category 0x59 -> `0x7a - opt[3]`
+  * 其他 -> `opt[3]`
+* payload[40]（仅 0x58/0x59）：
+  * category 0x58 -> `opt[11]`
+  * category 0x59 -> `0x7a - opt[11]`
+* category 0x54（STC32F）额外处理 payload[23]：
+  * 若 `opt[12]==0`：频率 `< 0x3216441` (52.5 MHz) 时写 1，否则写 2
+  * 否则写 `opt[12] - 1`
+
+### 3.3 选项字节的地址划分
+
+* 默认类别：`opt[3]` = 代码区大小 / 256（低 8 位），用户可见
+  `program_eeprom_split = opt[3] * 256`（`opt[3]==0` 且 total=64K 时解释为
+  65536）。
+* category 0x4c（STC32G12K128 等）：flash 128K，选项单位 1K；`opt[3]` =
+  EEPROM 块数 `(total-code)/0x400`，硬件读回 status[16] = `0x7f - opt[3]`。
+  `program_eeprom_split = total - opt[3]*0x400`。
+* category 0x59（STC32G144K246）：选项单位 2K，`opt[3]` =
+  `(total-code)/0x800`；硬件读回 `status[16] = 0x7a - opt[3]`；
+  payload[40] 对 `opt[11]` 做同样 `0x7a - x` 变换。
+* category 0x58（STC8051U/AI8051U）：`opt[3]` 与默认相同按 256 字节单位，
+  payload[39] 原样输出；`opt[11]` 原样输出到 payload[40]。
+
+## 4. 状态包选项布局
+
+状态包 payload 存在 `this+0x6b6`，实际选项字节位置按 category 分三组：
+
+| 状态字节 | Group B（多数 category） | Group A（0x3d,0x56,0x57） | Group C（0x4c,0x4f,0x54,0x58,0x59） |
+|---|---|---|---|
+| status[8] | - | - | opt1 / payload[37] |
+| status[9] | payload[32] | payload[32] | payload[32] |
+| status[10] | payload[36] | payload[36] | payload[36] |
+| status[11] | payload[37] | payload[37] | payload[34]（opt4） |
+| status[12] | - | payload[35]（opt5） | payload[35]（opt5） |
+| status[15] | payload[38] | payload[38] | payload[38] |
+| status[16] | payload[39] | payload[39] | payload[39] |
+
+* Group B 覆盖旧 STC8A/F、STC8G/8C/8H1K/8H3K 等。
+* Group A 是 STC8H8K8xU/STC8H2KxxU 这一类带 USB/COM-ICE 的布局。
+* Group C 是 STC32/STC8051U：RSTCFG 在 status[8]，status[11]/[12] 用于
+  opt4/opt5；官方 parser 不打印 ICE/disable-EEPROM 项，但按 builder
+  的寄存器顺序推断为 payload[34]/[35]。
+* 状态包中 option 字节到内部 `opt[]` 的逆变换由
+  `Stc8xOption._decode_status()` 完成：payload[32] 反推 `opt[14]` 的
+  bit0/1/4、RS485 bit0 和口令保护标志；category 0x4c/0x59 的 status[16]
+  按 0x7f/0x7a 反推 `opt[3]`。
+* 注意 STC32F category 0x54 的 `opt[12]`（WTST）和 0x58/0x59 的
+  `opt[11]`（用户系统区大小）在状态包里没有直接回读项，分别用自动模式
+  (0) / 默认 0xff 保留；设置选项后由 builder 正确编码。
+
+## 5. 校准流程（按 category/BSL 选择）
+
+官方在 `FUN_0043fe40` 中：
+
+| 类别 | BSL 条件 | 校准函数 | 实现 |
+|---|---|---|---|
+| 0x2d..0x34 | 全部 | `FUN_0043ed40` | `Stc8Protocol.calibrate()` |
+| >=0x35 | `< 0x74` | `FUN_0043f210` | `Stc8dProtocol._calibrate_compact()` |
+| >=0x35 | `>= 0x74` | `FUN_0043f730` | `Stc8dProtocol._calibrate_modern()` |
+
+### 5.1 FUN_0043ed40（STC8A/STC8F）
+
+* 第一轮包 6 字节：`00 02 00 00 80 00`；响应 2 个 big-endian u16 计数，
+  计数乘以 `baud/2` 得到 Hz。
+* 0x33/0x34（STC8F1K）若第二个计数对应频率 `<18 MHz`，两个计数翻倍，
+  最终 divider 最小为 2。
+* divider 从 1 搜索到 0x40 使 `target*divider` 进入计数范围，然后钳位
+  到 15；插值步长 `(high-low)>>7`，中心 trim 钳位 `1..0xfe`。
+* 第二轮 26 字节 `00 0C` + 3 个连续 trim (`center-1..center+1`) ×
+  4 个连续子范围 (`0..3`)；最多 6 次重试，中心 ±2；最终 trim range
+  为 0..3。
+
+### 5.2 FUN_0043f730（BSL>=0x74 现代流程）
+
+* 第一轮 18 字节 4 个范围 `0x00/0x10/0x20/0x30`，范围 trim 0x00/0xff；
+  响应 8 个 u16 计数，乘以握手波特率为 Hz。
+* 第二轮 26 字节 `00 0C` + 12 对：trim `center-7..center+4`，范围字节
+  `range<<4`；中心钳位 `7..0xfb`；divider 搜索最多 0x40 后钳位 15；
+  插值步长 `(high-low)>>8`；最多 6 次重试，中心 ±5/±8。
+* category 特殊：
+  * 0x54 STC32F：第一轮和第二轮首字节改为 `0x10`（类型 nibble 仍为 0）。
+  * 0x59 STC32G144K246：第一轮最后一个范围 `0x30` 改为 `0x20`
+    （包偏移 15、17 字节为 0x20），且两轮计数频率 ×2。
+  * 0x55 STC8H2K16T：两轮计数频率 ×2（flags `0x2a8000`）。
+* 最终 `trim_value=(adjust, range_byte)`，`trim_divider` 为钳位后的
+  divider，`trim_frequency = measured // divider`。
+
+### 5.3 FUN_0043f210（BSL<0x74 紧凑流程）
+
+* 第一轮 12 字节：`00 05 00 00 80 00 00 80 80 80 FF 00`，响应 5 个 u16
+  计数；前 4 个是两个粗范围 (0x00/0x80) 的测量，第 5 个用于决定是否选
+  高范围。
+* divider 搜索最多 0x40 后钳位 15；插值步长 `(high-low)>>7`；中心钳位
+  `1..0xfe`。
+* 第二轮 26 字节：3 个 trim (`center-1..center+1`) × 4 个子范围
+  `base..base+3`（base=0x00 或 0x80）；最多 6 次重试，中心 ±2。
+* 保留旧 STC8G 的 epilogue 行为：第一轮帧后补 12 个 `0x66`，第二轮帧后
+  补 19 个 `0x66`。
+
+## 6. 握手、擦除、烧写与 STC32 线性地址
+
+* 握手：STC8/STC32 默认类别 BSL>=0x72 发送 `05 00 00 5a a5`；响应类型
+  `05`，低 4 位匹配。
+* 擦除：`03 <blocks_hi> 00 5a a5`。参考代码区大小在旧 BSL 取型号表
+  `code`，新 BSL 取 `(status[16]&0xfe)*0x100`；若镜像超过代码区，则
+  `blocks_hi = ceil((erase_size-code_size)/512)`；普通镜像为 0。
+  STC32 大于 64 KiB 的镜像按实际长度和代码区判断。
+* 烧写块：
+  * 块大小 `this+0x110`：1a0>=2（STC8/32）为 **64 字节**。
+  * BSL 0x72..0x74：5 字节头
+    `[cmd, addr[15:8], addr[7:0], 5a, a5]`；首块 cmd=`0x22`，后续
+    `0x02`。
+  * BSL >=0x75：5 字节头
+    `[cmd, addr[15:8], addr[7:0], addr[31:24], addr[23:16]]`，不再带
+    `5a a5`。`stcgal` 已在 `Stc15Protocol.program_flash()` 中实现。
+  * 响应 `02 54`。官方 `FUN_00441c90` 数据块之后不发 `0x07` finish；
+    `Stc8Protocol/Stc8dProtocol/Stc8gProtocol` 已关闭旧 finish 包。
+* 选项包：40/41 字节 payload 经 `04 00 00 5a a5` 发送，响应 `04 54`。
+  旧 BSL 0x72/0x73 minor<2 的 `07` 用户密钥包未实现（stcgal 不支持
+  用户口令）。
+* **STC32/MCS-251 Intel HEX 线性地址**：
+  * 24-bit 地址空间顶部映射 Flash：`flash_base = 0x1000000 - total`
+    （STC32G12K128 128K -> `0xFE0000`；STC32G144K246 246K -> `0xFC2800`；
+    64K 型号 -> `0xFF0000`），见 PDF 示例：STC32G144 地址范围
+    `FC:2800H~FF:FFFFH`。
+  * 对带 type 04 记录的 STC32 HEX，`stcgal` 现在按上述 base 映射到从 0
+    开始的 Flash 偏移；无 type 04 的 64K 型号 HEX 直接按 0 基址处理。
+  * 修复了 `IHex` 之前忽略 type 02/04 基址以及稀疏空隙填 0 的问题：现在
+    `areas` 存绝对地址，`extract_data_mapped(base, fill=0xff)` 用于映射和
+    FF 填充。前端不再拒绝没有 type 04 的 MCS-251 HEX。
+
+## 7. 当前实现位置
+
+* `stcgal/stc8meta.py`：v6.96S 的 387 个目标型号 `MODEL_FLAGS`、所有选项
+  描述符表、category/布局/状态布局/flash base 辅助函数。
+* `stcgal/models.py`：补全缺失的 AI8/AI32/STC32/STC8051U/AI8051U 型号。
+* `stcgal/options.py`：`Stc8xOption` 通用描述符驱动选项类与官方
+  `FUN_0044a090` 三分支 payload builder；`Stc8h8k64uOption` 为其兼容包装。
+* `stcgal/protocols.py`：
+  * `Stc8Protocol` 使用 branch1 选项和 `FUN_0043ed40` 校准；
+  * `Stc8dProtocol`/`Stc8gProtocol` 使用 branch3 选项、BSL 相关的
+    `FUN_0043f210`/`FUN_0043f730` 校准及 category 特殊处理；
+  * BSL>=0x75 烧写头、STC8 无 0x07 finish、更新自动协议匹配 AI8/AI32/
+    STC8051U/AI8051U/STC8C 等。
+* `stcgal/ihex.py`、`stcgal/frontend.py`：Intel HEX 线性基址保留和 STC32
+  Flash 窗口映射，允许 64K 无 type04 HEX，修正稀疏空隙填充。
+* 测试：`tests/test_stc8_stc32_family.py`、`tests/test_stc8h8k64u_protocol.py`、
+  `tests/test_stc8h8k64u_options.py`、`tests/test_ihex.py`。
+
+## 8. 已知边界/未实现
+
+* 官方 GUI 的 `dc==6/8`（USB/HID/仿真工具模式）分支和 USB-HID ISP 传输
+  未在 stcgal 中实现；当前按 UART `dc=1` 处理，因此 SWD-ICE 使能位在
+  payload[34] 会被官方同样的 `|0x20` 强制；`program_options` 仍按 UART
+  路径发送。
+* 用户密钥/口令（`07` 包及 payload[22] 密钥内容）未实现；保留 payload
+  中与口令保护相关的 bit 状态。
+* 状态包的 Group C 中 opt4/opt5（SWD-ICE/COM-ICE/disable EEPROM）在官方
+  parser 未打印，当前按 status[11]/status[12] 推断反推；如果某些型号
+  不上报这两个字节，建议在设置选项时显式指定。
+* `opt[12]`（STC32F WTST）和 `opt[11]`（0x58/0x59 用户系统区大小）在
+  状态包中无直接回读，分别采用自动值 0 和默认 0xff。
+* BSL<0x74 的 `FUN_0043f210` 紧凑流程的 epilogue 12/19 个 `0x66` 是沿用
+  旧 STC8G 行为，官方 UART 层通过底层串口时序处理等价等待。

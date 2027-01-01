@@ -23,6 +23,11 @@
 import struct
 from abc import ABC
 from stcgal.utils import Utils
+from stcgal.stc8meta import (
+    flags_for_magic, category_for_magic, layout_for_magic,
+    is_legacy_stc8, status_layout_for_category, split_unit_for_category,
+    OPTION_LAYOUTS,
+)
 
 class BaseOption(ABC):
     """Base class for options"""
@@ -791,230 +796,463 @@ class Stc8Option(BaseOption):
         self.msr[4] = num_val // 256
 
 
-class Stc8h8k64uOption(BaseOption):
-    """Option handling for STC8H8K64U.
+class Stc8xOption(BaseOption):
+    """Generic option handling for the STC8 and STC32 families.
 
-    The option page of the official STC-ISP v6.96S uses a 16 byte internal
-    option block plus three auxiliary bytes (0x10..0x12).  The layout below
-    mirrors the descriptor table at 0x5191f8 (category 0x3d) and the packet
-    builder at FUN_0044a090.  Raw status option bytes are decoded into this
-    internal representation and encoded back by the protocol handler, so
-    options that are not exposed here are preserved.
+    The layout follows the descriptor tables and 40/41-byte payload builder
+    (FUN_0044a090) of STC-ISP v6.96S.  ``opt`` is the 19-byte internal option
+    array used by the official tool (16 option-page bytes plus RS485 helper
+    bytes); the status packet is decoded into this representation and
+    :meth:`build_payload` converts it back to the MCU option payload.
     """
 
-    def __init__(self, status_packet):
+    # Logical descriptor ID -> option name.  Tool-only descriptors (IRC input,
+    # Program OR, trim mode, fill actions, etc.) are intentionally omitted.
+    LID_NAMES = {
+        0x05: "bsl_pindetect_enabled",
+        0x07: "por_reset_delay",
+        0x09: "reset_pin_enabled",
+        0x0b: "low_voltage_reset",
+        0x0d: "low_voltage_threshold",
+        0x11: "watchdog_por_enabled",
+        0x13: "watchdog_prescale",
+        0x15: "watchdog_stop_idle",
+        0x17: "eeprom_erase_enabled",
+        0x19: "rstout_por_state",
+        0x1b: "uart2_passthrough",
+        0x1d: "uart2_pin_mode",
+        0x25: "clock_gain",
+        0x41: "uart1_remap",
+        0x43: "epwm_open_drain",
+        0x45: "program_eeprom_split",
+        0x4a: "usb_ice_enabled",
+        0x4c: "usb_auto_calibration",
+        0x4e: "com_ice_port",
+        0x50: "usb_isp_clock_source",
+        0x52: "eeprom_disabled",
+        0x5a: "swd_ice_enabled",
+        0x5c: "swd_ice_port",
+        0x5e: "usb_isp_enabled",
+        0x64: "wtst_initial_value",
+        0x66: "p54_switch_enabled",
+        0x68: "p10_p11_swap_enabled",
+        0x6a: "cpu_mode",
+        0x6c: "user_system_program_enabled",
+        0x6e: "user_system_program_size",
+    }
+
+    def __init__(self, status_packet, magic, bsl_version=0x74, model=None):
         super().__init__()
-        assert len(status_packet) >= 17
-
-        # Status packet option bytes (see FUN_00445260):
-        # status[9]  = option payload byte 32
-        # status[10] = option payload byte 36
-        # status[11] = option payload byte 37
-        # status[12] = option payload byte 35
-        # status[15] = option payload byte 38
-        # status[16] = option payload byte 39
-        raw9 = status_packet[9]
-        raw10 = status_packet[10]
-        raw11 = status_packet[11]
-        raw12 = status_packet[12]
-        raw15 = status_packet[15]
-        raw16 = status_packet[16]
-
-        # Internal STC-ISP option block, see FUN_0044a090.
+        self.magic = magic
+        self.flags = flags_for_magic(magic)
+        self.category = category_for_magic(magic)
+        self.legacy = is_legacy_stc8(self.category)
+        self.bsl_version = bsl_version
+        self.model = model
+        self.layout_name = layout_for_magic(magic)
+        self.status_layout = status_layout_for_category(self.category)
         self.opt = bytearray([0xff] * 19)
-        self.opt[0] = raw10
-        self.opt[1] = raw11
-        self.opt[2] = raw15 & 0x7f
-        self.opt[3] = raw16
-        self.opt[5] = raw12
-        # opt[4] is left at 0xff (payload byte 34 = opt[4] | 0x20).
+        self.password_protected = False
+        self.raw_status = bytes(status_packet)
+        self._decode_status(status_packet)
 
-        # Decode payload byte 32 into opt[14]:
-        #   payload32 = ((opt[14] | 0xec) ^ 0x02)
+        # Build the exposed option list from the official descriptor table.
+        self._desc = {}
+        options = []
+        if self.layout_name and self.layout_name in OPTION_LAYOUTS:
+            for lid, idx, mask, flags in OPTION_LAYOUTS[self.layout_name]:
+                if idx == 255:
+                    continue
+                name = self.LID_NAMES.get(lid)
+                if not name or name in self._desc:
+                    continue
+                self._desc[name] = (idx, mask, flags)
+                options.append((name,
+                                lambda n=name: self._get_option_value(n),
+                                lambda v, n=name: self._set_option_value(n, v)))
+        # Ambiguous options whose descriptor is only present in some tables
+        # are added on demand by the table above; for STC8H8K64U keep the
+        # historical option naming/order compatible with earlier tests.
+        if self.magic in (0xf784, 0x7784):
+            order = ["reset_pin_enabled", "clock_gain",
+                     "watchdog_por_enabled", "watchdog_stop_idle",
+                     "watchdog_prescale", "low_voltage_reset",
+                     "low_voltage_threshold", "eeprom_erase_enabled",
+                     "bsl_pindetect_enabled", "por_reset_delay",
+                     "uart1_remap", "program_eeprom_split",
+                     "usb_isp_enabled", "usb_ice_enabled",
+                     "usb_auto_calibration", "com_ice_port"]
+            by_name = {n: (n, g, s) for n, g, s in options}
+            ordered = []
+            for n in order:
+                if n in by_name:
+                    ordered.append(by_name[n])
+            for item in options:
+                if item[0] not in order:
+                    ordered.append(item)
+            options = ordered
+        self.options = tuple(options)
+
+    # ------------------------------------------------------------------
+    # Status packet decoding
+    # ------------------------------------------------------------------
+    def _decode_status(self, status):
+        if status is None or len(status) < 17:
+            raise ValueError("status packet too short for STC8 options")
+        group = self.status_layout
+        # Option registers stored in the status packet.
+        self.opt[0] = status[10]
+        if group == "C":
+            self.opt[1] = status[8]
+            self.opt[4] = status[11]
+            self.opt[5] = status[12]
+        elif group == "A":
+            self.opt[1] = status[11]
+            self.opt[5] = status[12]
+        else:
+            self.opt[1] = status[11]
+
+        if self.legacy:
+            self.opt[2] = status[15]
+        else:
+            self.opt[2] = status[15] & 0x7f
+
+        raw16 = status[16]
+        if not self.legacy and (self.flags & 8):
+            if self.category == 0x4c:
+                self.opt[3] = (0x7f - raw16) & 0xff
+            elif self.category == 0x59:
+                self.opt[3] = (0x7a - raw16) & 0xff
+            else:
+                self.opt[3] = raw16
+        else:
+            self.opt[3] = raw16
+
+        # Payload byte 32 = ((opt[14] | 0xec) ^ 0x02), with bit 2
+        # controlled by RS485 option opt[16] bit 0 and bit 3 by the
+        # user-key check flag.
+        b = status[9]
         opt14 = 0
-        if raw9 & 0x01:
+        if b & 0x01:
             opt14 |= 0x01
-        if not (raw9 & 0x02):
+        if not (b & 0x02):
             opt14 |= 0x02
-        if raw9 & 0x10:
+        if b & 0x10:
             opt14 |= 0x10
         self.opt[14] = opt14
-
-        # Auxiliary byte 0x10: bit 0 is derived from the RS485 control bit
-        # (payload byte 32 bit 2); bits 1 and 2 are kept set to disable the
-        # RS485 pin handling in payload bytes 1/3/6/7.
-        self.opt[16] = 0xff if (raw9 & 0x04) else 0xfe
+        self.opt[16] = 0xff if (b & 0x04) else 0xfe
         self.opt[17] = 0xff
         self.opt[18] = 0xff
+        self.password_protected = not bool(b & 0x08)
 
-        # Preserve the "check user password next download" flag.  The
-        # official builder clears payload byte 32 bit 3 when a user key is
-        # configured; stcgal does not handle user keys, so keep the state
-        # reported by the MCU.
-        self.password_protected = not bool(raw9 & 0x08)
+        # STC32F WTST option byte 12 is not readable from the status
+        # packet; zero selects STC-ISP's automatic frequency-based value.
+        if self.category == 0x54:
+            self.opt[12] = 0
 
-        self.options = (
-            ("reset_pin_enabled", self.get_reset_pin_enabled, self.set_reset_pin_enabled),
-            ("clock_gain", self.get_clock_gain, self.set_clock_gain),
-            ("watchdog_por_enabled", self.get_watchdog, self.set_watchdog),
-            ("watchdog_stop_idle", self.get_watchdog_idle, self.set_watchdog_idle),
-            ("watchdog_prescale", self.get_watchdog_prescale, self.set_watchdog_prescale),
-            ("low_voltage_reset", self.get_lvrs, self.set_lvrs),
-            ("low_voltage_threshold", self.get_low_voltage, self.set_low_voltage),
-            ("eeprom_erase_enabled", self.get_ee_erase, self.set_ee_erase),
-            ("bsl_pindetect_enabled", self.get_pindetect, self.set_pindetect),
-            ("por_reset_delay", self.get_por_delay, self.set_por_delay),
-            ("uart1_remap", self.get_uart1_remap, self.set_uart1_remap),
-            ("program_eeprom_split", self.get_flash_split, self.set_flash_split),
-            ("usb_isp_enabled", self.get_usb_isp, self.set_usb_isp),
-            ("usb_ice_enabled", self.get_usb_ice, self.set_usb_ice),
-            ("usb_auto_calibration", self.get_usb_auto_calibration, self.set_usb_auto_calibration),
-            ("com_ice_port", self.get_com_ice_port, self.set_com_ice_port),
-        )
+    # ------------------------------------------------------------------
+    # Descriptor bit helpers
+    # ------------------------------------------------------------------
+    def _desc_for(self, name):
+        return self._desc[name]
 
-    def get_msr(self):
-        return bytes(self.opt)
+    def _raw_bit(self, name):
+        idx, mask, _ = self._desc_for(name)
+        return bool(self.opt[idx] & mask)
 
-    def _get_bit(self, index, mask):
-        return bool(self.opt[index] & mask)
+    def _checkbox(self, name):
+        idx, mask, flags = self._desc_for(name)
+        raw = bool(self.opt[idx] & mask)
+        if flags & 1:
+            return not raw
+        return raw
 
-    def _set_bit(self, index, mask, val):
-        val = Utils.to_bool(val)
-        if val:
-            self.opt[index] |= mask
+    def _set_checkbox(self, name, val):
+        idx, mask, flags = self._desc_for(name)
+        checked = Utils.to_bool(val)
+        if flags & 1:
+            checked = not checked
+        if checked:
+            self.opt[idx] |= mask
         else:
-            self.opt[index] &= (~mask & 0xff)
+            self.opt[idx] &= (~mask & 0xff)
 
-    # opt[1] / payload byte 37 (RSTCFG-like option byte)
-    def get_reset_pin_enabled(self):
-        # Descriptor: "RESET pin used as I/O port", inverted checkbox.
-        # Hardware option bit 1 means RESET pin enabled.
-        return self._get_bit(1, 0x10)
+    def _field_shift(self, mask):
+        shift = 0
+        while shift < 8 and not (mask & (1 << shift)):
+            shift += 1
+        return shift
 
-    def set_reset_pin_enabled(self, val):
-        self._set_bit(1, 0x10, val)
+    def _field(self, name):
+        idx, mask, flags = self._desc_for(name)
+        shift = self._field_shift(mask)
+        value = (self.opt[idx] & mask) >> shift
+        if flags & 1:
+            value ^= (mask >> shift)
+        return value
 
-    def get_lvrs(self):
-        # Descriptor: "Enable Low-Voltage reset", inverted checkbox.
-        return not self._get_bit(1, 0x40)
+    def _set_field(self, name, value):
+        idx, mask, flags = self._desc_for(name)
+        shift = self._field_shift(mask)
+        v = Utils.to_int(value)
+        maxv = mask >> shift
+        if v < 0 or v > maxv:
+            raise ValueError("must be one of %s" % list(range(0, maxv + 1)))
+        if flags & 1:
+            v ^= maxv
+        self.opt[idx] &= (~mask & 0xff)
+        self.opt[idx] |= (v << shift) & mask
 
-    def set_lvrs(self, val):
-        self._set_bit(1, 0x40, not Utils.to_bool(val))
+    # ------------------------------------------------------------------
+    # Individual option getters/setters
+    # ------------------------------------------------------------------
+    def _get_option_value(self, name):
+        if name == "reset_pin_enabled":
+            # Descriptor is "RESET pin used as I/O port"; invert checkbox.
+            return not self._checkbox(name)
+        if name in ("low_voltage_reset", "watchdog_por_enabled",
+                    "watchdog_stop_idle", "eeprom_erase_enabled",
+                    "bsl_pindetect_enabled", "usb_isp_enabled",
+                    "usb_ice_enabled", "usb_auto_calibration",
+                    "swd_ice_enabled", "epwm_open_drain",
+                    "uart2_passthrough", "uart1_remap",
+                    "p54_switch_enabled", "p10_p11_swap_enabled",
+                    "user_system_program_enabled", "eeprom_disabled"):
+            return self._checkbox(name)
+        if name == "clock_gain":
+            return "high" if self._checkbox(name) else "low"
+        if name == "por_reset_delay":
+            return "long" if self._checkbox(name) else "short"
+        if name == "rstout_por_state":
+            return "low" if self._checkbox(name) else "high"
+        if name == "uart2_pin_mode":
+            return "push-pull" if self._checkbox(name) else "normal"
+        if name == "watchdog_prescale":
+            return 2 ** (self._field(name) + 1)
+        if name == "low_voltage_threshold":
+            return self._field(name)
+        if name == "com_ice_port":
+            return self._field(name)
+        if name == "swd_ice_port":
+            return self._field(name)
+        if name == "usb_isp_clock_source":
+            return self._field(name)
+        if name == "program_eeprom_split":
+            return self._get_flash_split()
+        if name == "wtst_initial_value":
+            return self.opt[self._desc_for(name)[0]]
+        if name == "cpu_mode":
+            return "32-bit" if self._raw_bit(name) else "8-bit"
+        if name == "user_system_program_size":
+            return self.opt[self._desc_for(name)[0]]
+        raise ValueError("unknown option %s" % name)
 
-    def get_low_voltage(self):
-        # Hardware encoding is inverse of RSTCFG LVDS: 0=3.0V ... 3=2.0V.
-        # The user visible index is 0=2.0V, 1=2.4V, 2=2.7V, 3=3.0V.
-        return 3 - (self.opt[1] & 0x03)
+    def _set_option_value(self, name, val):
+        if name == "reset_pin_enabled":
+            self._set_checkbox(name, not Utils.to_bool(val))
+            return
+        if name in ("low_voltage_reset", "watchdog_por_enabled",
+                    "watchdog_stop_idle", "eeprom_erase_enabled",
+                    "bsl_pindetect_enabled", "usb_isp_enabled",
+                    "usb_ice_enabled", "usb_auto_calibration",
+                    "swd_ice_enabled", "epwm_open_drain",
+                    "uart2_passthrough", "uart1_remap",
+                    "p54_switch_enabled", "p10_p11_swap_enabled",
+                    "user_system_program_enabled", "eeprom_disabled"):
+            self._set_checkbox(name, val)
+            return
+        if name == "clock_gain":
+            gains = {"low": False, "high": True}
+            if val not in gains:
+                raise ValueError("must be one of %s" % list(gains.keys()))
+            self._set_checkbox(name, gains[val])
+            return
+        if name == "por_reset_delay":
+            delays = {"short": False, "long": True}
+            if val not in delays:
+                raise ValueError("must be one of %s" % list(delays.keys()))
+            self._set_checkbox(name, delays[val])
+            return
+        if name == "rstout_por_state":
+            states = {"high": False, "low": True}
+            if val not in states:
+                raise ValueError("must be one of %s" % list(states.keys()))
+            self._set_checkbox(name, states[val])
+            return
+        if name == "uart2_pin_mode":
+            modes = {"normal": False, "push-pull": True}
+            if val not in modes:
+                raise ValueError("must be one of %s" % list(modes.keys()))
+            self._set_checkbox(name, modes[val])
+            return
+        if name == "watchdog_prescale":
+            v = Utils.to_int(val)
+            wd_vals = {2: 0, 4: 1, 8: 2, 16: 3, 32: 4, 64: 5,
+                       128: 6, 256: 7}
+            if v not in wd_vals:
+                raise ValueError("must be one of %s" % list(wd_vals.keys()))
+            self._set_field(name, wd_vals[v])
+            return
+        if name == "low_voltage_threshold":
+            self._set_field(name, val)
+            return
+        if name in ("com_ice_port", "swd_ice_port",
+                    "usb_isp_clock_source"):
+            self._set_field(name, val)
+            return
+        if name == "program_eeprom_split":
+            self._set_flash_split(val)
+            return
+        if name == "wtst_initial_value":
+            v = Utils.to_int(val)
+            if v not in range(0, 256):
+                raise ValueError("must be in range 0..255")
+            self.opt[self._desc_for(name)[0]] = v
+            return
+        if name == "cpu_mode":
+            if isinstance(val, str):
+                key = val.strip().lower()
+                mapping = {"8-bit": False, "8bit": False, "8": False,
+                           "32-bit": True, "32bit": True, "32": True}
+                if key not in mapping:
+                    raise ValueError("must be one of 8-bit, 32-bit")
+                v = mapping[key]
+            else:
+                v = Utils.to_bool(val)
+            self._set_checkbox(name, v)
+            return
+        if name == "user_system_program_size":
+            v = Utils.to_int(val)
+            if v not in range(0, 256):
+                raise ValueError("must be in range 0..255")
+            self.opt[self._desc_for(name)[0]] = v
+            return
+        raise ValueError("unknown option %s" % name)
 
-    def set_low_voltage(self, val):
-        val = Utils.to_int(val)
-        if val not in range(0, 4):
-            raise ValueError("must be one of %s" % list(range(0, 4)))
-        self.opt[1] &= 0xfc
-        self.opt[1] |= 3 - val
+    def _get_flash_split(self):
+        cat = self.category
+        total = self.model.total if self.model else None
+        if cat == 0x4c:
+            if total is None: total = 0x20000
+            return total - self.opt[3] * 0x400
+        if cat == 0x59:
+            if total is None: total = 0x3d800
+            return total - self.opt[3] * 0x800
+        val = self.opt[3] * 0x100
+        if val == 0 and total == 0x10000:
+            return total
+        return val
 
-    # opt[0] / payload byte 36
-    def get_clock_gain(self):
-        return "high" if self._get_bit(0, 0x02) else "low"
+    def _set_flash_split(self, val):
+        cat = self.category
+        total = self.model.total if self.model else None
+        v = Utils.to_int(val)
+        if cat == 0x4c:
+            if total is None: total = 0x20000
+            if v < 0x400 or v > total or (v % 0x400):
+                raise ValueError("invalid code flash size")
+            self.opt[3] = (total - v) // 0x400
+            return
+        if cat == 0x59:
+            if total is None: total = 0x3d800
+            if v < 0x800 or v > total or (v % 0x800):
+                raise ValueError("invalid code flash size")
+            self.opt[3] = (total - v) // 0x800
+            return
+        if total is None: total = 0x10000
+        if v < 512 or v > total or (v % 512):
+            raise ValueError("must be between 512 and %d bytes and a multiple of 512 bytes" % total)
+        self.opt[3] = (v // 0x100) & 0xff
 
-    def set_clock_gain(self, val):
-        gains = {"low": 0, "high": 1}
-        if val not in gains.keys():
-            raise ValueError("must be one of %s" % list(gains.keys()))
-        self._set_bit(0, 0x02, gains[val])
+    # ------------------------------------------------------------------
+    # Payload builder: port of FUN_0044a090
+    # ------------------------------------------------------------------
+    def build_payload(self, trim_frequency, trim_value, trim_divider,
+                      bsl_version=0x74, dc=1):
+        opt = self.opt
+        flags = self.flags
+        cat = self.category
+        payload = bytearray([0xff] * 40)
 
-    def get_por_delay(self):
-        return "long" if self._get_bit(0, 0x80) else "short"
+        # RS485 helper bytes (payload 1/3/6/7).
+        payload[1] = opt[17]
+        payload[3] = ((~opt[16]) & 0x02) << 3
+        payload[6] = ((~opt[16]) & 0x04) << 2
+        payload[7] = opt[18]
 
-    def set_por_delay(self, val):
-        delays = {"short": 0, "long": 1}
-        if val not in delays.keys():
-            raise ValueError("must be one of %s" % list(delays.keys()))
-        self._set_bit(0, 0x80, delays[val])
+        # Common payload byte 32 (option byte 14 transform).
+        b32 = ((opt[14] | 0xec) ^ 0x02) & 0xff
+        if (opt[16] & 0x01) == 0:
+            b32 &= 0xfb
+        if self.password_protected:
+            b32 &= 0xf7
 
-    def get_uart1_remap(self):
-        return self._get_bit(0, 0x40)
+        if self.legacy:
+            # FUN_0044a090 category 0x168000..0x1a0000 branch (STC8A/8F).
+            payload[0x16] = 0  # user key length
+            payload[0x18:0x1c] = struct.pack(">I", int(trim_frequency))
+            payload[0x1c] = trim_value[0]
+            payload[0x1d] = trim_value[1]
+            payload[0x1e] = trim_divider
+            payload[0x20] = b32
+            payload[0x24] = opt[0]
+            payload[0x25] = opt[1]
+            payload[0x26] = opt[2]
+            if dc == 6:
+                payload[0x26] = opt[2] & 0x7f
+            if flags & 8:
+                payload[0x27] = opt[3]
+            return bytes(payload)
 
-    def set_uart1_remap(self, val):
-        self._set_bit(0, 0x40, val)
+        # Modern branch: categories >= 0x35 (0x1a8000).
+        payload[0x15] = opt[10]
+        payload[0x16] = 0  # user key length
+        if cat == 0x54:
+            # STC32F: payload byte 23 selects CPU/WTST mode.
+            if opt[12] == 0:
+                payload[0x17] = 1 if trim_frequency < 0x3216441 else 2
+            else:
+                payload[0x17] = (opt[12] - 1) & 0xff
+        payload[0x18:0x1c] = struct.pack(">I", int(trim_frequency))
+        payload[0x1c] = trim_value[0]
+        payload[0x1d] = trim_value[1]
+        payload[0x1e] = trim_divider
+        payload[0x1f] = opt[13]
+        payload[0x20] = b32
+        payload[0x22] = opt[4] | 0x20
+        if dc == 8:
+            payload[0x22] &= 0xdf
+        payload[0x23] = opt[5]
+        payload[0x24] = opt[0]
+        payload[0x25] = opt[1]
+        if bsl_version < 0x74 and cat == 0x3d:
+            payload[0x25] ^= 0x10
+        payload[0x26] = opt[2] | 0x80
+        if dc == 6:
+            payload[0x26] = opt[2] & 0x7f
+        if (flags & 8) == 0:
+            payload[0x27] = 0xff
+        elif cat == 0x4c:
+            payload[0x27] = (0x7f - opt[3]) & 0xff
+        elif cat == 0x59:
+            payload[0x27] = (0x7a - opt[3]) & 0xff
+        else:
+            payload[0x27] = opt[3]
+        if cat == 0x58:
+            payload.append(opt[11])
+        elif cat == 0x59:
+            payload.append((0x7a - opt[11]) & 0xff)
+        return bytes(payload)
 
-    # opt[2] / payload byte 38 (WDT_CONTR-like option byte)
-    def get_watchdog(self):
-        return not self._get_bit(2, 0x20)
 
-    def set_watchdog(self, val):
-        self._set_bit(2, 0x20, not Utils.to_bool(val))
+class Stc8h8k64uOption(Stc8xOption):
+    """Backwards-compatible STC8H8K64U option helper."""
 
-    def get_watchdog_idle(self):
-        return not self._get_bit(2, 0x08)
-
-    def set_watchdog_idle(self, val):
-        self._set_bit(2, 0x08, not Utils.to_bool(val))
-
-    def get_watchdog_prescale(self):
-        return 2 ** ((self.opt[2] & 0x07) + 1)
-
-    def set_watchdog_prescale(self, val):
-        val = Utils.to_int(val)
-        wd_vals = {2: 0, 4: 1, 8: 2, 16: 3, 32: 4, 64: 5, 128: 6, 256: 7}
-        if val not in wd_vals.keys():
-            raise ValueError("must be one of %s" % list(wd_vals.keys()))
-        self.opt[2] &= 0xf8
-        self.opt[2] |= wd_vals[val]
-
-    # opt[3] / payload byte 39 (user EEPROM size / code limit)
-    def get_flash_split(self):
-        return self.opt[3] * 256
-
-    def set_flash_split(self, val):
-        num_val = Utils.to_int(val)
-        if num_val < 512 or num_val > 65024 or (num_val % 512) != 0:
-            raise ValueError("must be between 512 and 65024 bytes and a multiple of 512 bytes")
-        self.opt[3] = num_val // 256
-
-    # opt[14] / payload byte 32 side options
-    def get_ee_erase(self):
-        # Descriptor: "Erase all EEPROM data next time program code",
-        # inverted checkbox.  payload bit 1 = ~opt[14] bit 1.
-        return not self._get_bit(14, 0x02)
-
-    def set_ee_erase(self, val):
-        self._set_bit(14, 0x02, not Utils.to_bool(val))
-
-    def get_pindetect(self):
-        # Descriptor: "Next time can program only when P3.2 && P3.3 are
-        # LOW", inverted checkbox.  True means the pins are checked.
-        return not self._get_bit(14, 0x01)
-
-    def set_pindetect(self, val):
-        self._set_bit(14, 0x01, not Utils.to_bool(val))
-
-    def get_usb_isp(self):
-        return self._get_bit(14, 0x10)
-
-    def set_usb_isp(self, val):
-        self._set_bit(14, 0x10, val)
-
-    # opt[5] / payload byte 35 (ICE / USB calibration options)
-    def get_usb_ice(self):
-        # Descriptor: "Enable USB-ICE function", inverted checkbox.
-        return not self._get_bit(5, 0x20)
-
-    def set_usb_ice(self, val):
-        self._set_bit(5, 0x20, not Utils.to_bool(val))
-
-    def get_usb_auto_calibration(self):
-        return self._get_bit(5, 0x01)
-
-    def set_usb_auto_calibration(self, val):
-        self._set_bit(5, 0x01, val)
-
-    def get_com_ice_port(self):
-        return (self.opt[5] >> 6) & 0x03
-
-    def set_com_ice_port(self, val):
-        val = Utils.to_int(val)
-        if val not in range(0, 4):
-            raise ValueError("must be one of %s" % list(range(0, 4)))
-        self.opt[5] &= 0x3f
-        self.opt[5] |= val << 6
+    def __init__(self, status_packet):
+        from stcgal.models import MCUModelDatabase
+        try:
+            model = MCUModelDatabase.find_model(0xf784)
+        except Exception:
+            model = None
+        Stc8xOption.__init__(self, status_packet, 0xf784,
+                             bsl_version=0x74, model=model)

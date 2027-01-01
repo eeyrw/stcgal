@@ -252,6 +252,17 @@ FFFFFF00FFFF00FFFFFFFFFFFFFFFFFFFFFFFFFFFFFF00FF01518000 5D0201 FF FD FF FF FF 8
    暴露这些字段，但底层未涉及字节会被保留。
 5. 修复 `BaseOption.get_option()` 调用 getter 时多传 `name` 参数的 bug
    （该函数原本不可用）。
+6. **调频/校准协议按 BSL 版本选择并完全对齐官方**：旧 `Stc8dProtocol`/
+   `Stc8gProtocol` 固定使用“新流程”，且第二轮偏移量、范围编码、中心钳位、
+   divider 搜索和重试逻辑均与 STC-ISP v6.96S 不一致。现已按官方
+   `FUN_0043fe20` 改为：BSL<0x74 使用 `FUN_0043f210` 紧凑流程，BSL>=0x74
+   使用 `FUN_0043f730` 新流程；两条流程的包格式、范围/中心计算、divider
+   搜索（最多 0x40，随后钳位到 15）、最多 6 次第二轮重试均逐行移植。
+7. **移除 STC8D/STC8G 烧写结束的 0x07 包**：STC-ISP v6.96S 的
+   `FUN_00441c90` 在数据块写完后不再发送 `07 00 00 5a a5`；旧 stcgal 在
+   BSL>=0x72 时发送该历史包（官方仅把 0x07 用作发送用户密钥）。现在
+   `Stc8dProtocol`/`Stc8gProtocol` 不再发送；旧 STC15/STC8 协议的超类默认
+   行为保持不变。
 
 ### 实现位置
 
@@ -263,15 +274,154 @@ FFFFFF00FFFF00FFFFFFFFFFFFFFFFFFFFFFFFFFFFFF00FF01518000 5D0201 FF FD FF FF FF 8
   * `Stc8Protocol.build_options_stc8h8k64u()`：逐行移植官方
     `FUN_0044a090` 的 STC8H8K64U 分支；`Stc8Protocol.build_options()` 和
     `Stc8dProtocol.build_options()` 在检测到该选项类型时调用它。
+  * `Stc8dProtocol.calibrate()` / `_calibrate_modern()` / `_calibrate_compact()`：
+    按 BSL 版本移植 `FUN_0043f730` / `FUN_0043f210`；`Stc8gProtocol` 复用同一
+    校准实现。`stcgal/frontend.py` 中旧的 `stc8g` 频率阈值临时分支已移除。
+  * `Stc15Protocol.SEND_WRITE_FINISH` 使 `Stc8dProtocol`/`Stc8gProtocol`
+    跳过历史 0x07 结束包。
 * 保留的原始状态位：未暴露的 `opt[4]/opt[10]/opt[13]` 保持 0xff；
   `opt[13]/opt[10]` 如需从配置/状态扩展可继续在选项中加字段；
   `password_protected` 与 `opt[16]` 的 RS485 控制位由状态包反推保留，
   避免 stcgal 写选项时误改口令检查/RS485 控制位。
 * `stcgal/models.py` 增加官方 6.96S 中的 `AI8H8K64U`（magic `0x7784`，与
   STC8H8K64U 同尺寸）别名；`StcAutoProtocol` 增加 `AI8H` 匹配。
-* 测试：`tests/test_stc8h8k64u_options.py`。
+* 测试：`tests/test_stc8h8k64u_options.py`（选项布局/编码）和
+  `tests/test_stc8h8k64u_protocol.py`（新旧校准流程、重试/divider、切换波特率、
+  无 0x07 结束包）。
 
-## 8. 复现 Ghidra 分析
+## 8. 下载协议：校准、切换波特率、擦除与烧写
+
+### 8.1 校准流程选择（FUN_0043fe20）
+
+对 `flags & 0x7f8000 >= 0x1a8000` 的型号（STC8H/STC8G/STC8A-D4/STC8C/
+STC32 等，包含 STC8H8K64U `0x1e8000`），STC-ISP 在 `FUN_0043fe40` 中根据
+`this+0x178`（BSL 主版本字节）选择：
+
+* BSL `< 0x74`：`FUN_0043f210`（紧凑流程，12 字节第一轮）
+* BSL `>= 0x74`：`FUN_0043f730`（新流程，18 字节第一轮）
+
+`this+0xf8` 是目标频率 Hz，`this+0xe4` 是握手波特率；MCU 返回的每个
+16 位计数乘以 `this+0xe4` 即测得频率 Hz。旧 stcgal 仅按型号类（`Stc8d`
+对 `Stc8g`）静态选择，且第二轮参数与官方不一致。
+
+### 8.2 新流程（FUN_0043f730，BSL>=0x74）
+
+第一轮发送 18 字节：
+
+```
+00 08 00 00 FF 00 00 10 FF 10 00 20 FF 20 00 30 FF 30
+```
+
+即 4 个粗调范围 `0x00/0x10/0x20/0x30`，每范围测 trim `0x00` 和 `0xff`。
+响应为 8 个 big-endian u16 计数。官方处理：
+
+* 按范围 0、1、2、3 依次判断目标（乘以 divider 后）是否落在对应计数区间；
+  范围插值 step 为 `(high-low)>>8`，即相当于乘以 256，结果钳位到 8 位。
+* 若目标低于范围 2 下界，则递增 divider（从 1 搜到 0x40）并令
+  `scaled_target += target`；若落在范围 2 上界与范围 3 下界之间，取距离
+  更近的范围边界（trim `0xff` 或 `0x00`）。
+* 搜索结束后若 `divider >= 0x10`，官方把它钳位为 `0x0f`。
+* 第二轮中心 trim 钳位到 `7..0xfb`，发送 26 字节：
+
+```
+00 0C
+(center-7, range<<4) ... (center+4, range<<4)   # 共 12 对
+```
+
+  其中 range 为第一轮选中的 `0..3`，范围字节为 `range << 4`。
+* 第二轮响应 12 个 u16 计数；最多重试 6 次（`attempts` 从 1 到 6）：
+  若 `target*divider` 大于最后一对（`center+4`）的测得频率且
+  `center < 0xfb`，则 `center += 5` 重试；若小于第一对（`center-7`）的
+  测得频率且 `center > 7`，则 `center -= 8` 重试；否则停止。
+* 选最接近 `target*divider` 的候选，写入：
+  `trim_frequency = measured_freq // divider`（整数除法）、
+  `trim_value = (candidate_adjust, candidate_range_byte)`、
+  `trim_divider = divider`。
+
+### 8.3 紧凑流程（FUN_0043f210，BSL<0x74）
+
+第一轮发送 12 字节：
+
+```
+00 05 00 00 80 00 00 80 80 80 FF 00
+```
+
+响应为 5 个 u16 计数（前 4 个是两个粗范围 `0x00`/`0x80` 的测量值，
+第 5 个为最大计数）。官方处理：
+
+* 若 `freqs[4] < target` 或（`target < freqs[0]` 且
+  `freqs[4] < target*2`），选粗范围 `0x80`，否则选 `0x00`。
+* 与旧流程相同地搜索 divider（最多 0x40，随后钳位到 15），但插值 step 为
+  `(high-low)>>7`（相当于乘以 128），中心 trim 钳位到 `1..0xfe`。
+* 第二轮同样发送 26 字节 `00 0C` + 12 对，但候选排列为
+  3 个连续 trim（`center-1, center, center+1`）× 4 个连续子范围
+  （`base+0..base+3`，`base` 为 `0x00` 或 `0x80`）。
+* 重试最多 6 次：目标高于最后候选且 `center < 0xfe` 时 `center += 2`；
+  目标低于第一候选且 `center > 1` 时 `center -= 2`。
+* 最终 `trim_value = (adjust, base + subrange)`，
+  `trim_frequency = measured_freq // divider`，`trim_divider = divider`。
+* stcgal 保留了旧 STC8G 实现的 epilogue 行为：第一轮帧后补 12 个 `0x66`，
+  第二轮帧后补 19 个 `0x66`。
+
+### 8.4 切换波特率（FUN_00440110 默认分支，类别 0x3d、1a4=1）
+
+官方默认分支构造 8 字节包：
+
+```
+01 <prog_trim_adjust> <prog_trim_range> <baud_div_hi> <baud_div_lo> <byte5> <byte6> 98
+```
+
+* 字节 1/2 来自 `this+0x6b0/0x6b1`，对现代校准流程这两个字节保持 0。
+* 字节 3/4 是从 24 MHz 计算出的 UART 波特率重装值（例如 115200 时为
+  `FF CC`）。
+* 字节 5/6 在官方反汇编中**没有被写入**（保留第二轮校准缓冲区的内容）；
+  即 1a4=1 的 STC8 系列固件并不依赖这两个字节。stcgal 仍按旧 STC15/STC8
+  习惯发送 `(trim_range, trim_adjust)`，但字节 1/2 同样发送 0,0，与官方
+  可观察 trace 兼容。
+* 字节 7 来自 `FUN_0043c1f0()`，对 STC8H8K64U 类别为 `0x98`。
+
+### 8.5 擦除与烧写（FUN_00441320 / FUN_00441c90）
+
+* 握手：1a0=3 时发送 `05 00 00 5a a5`（类别 0x3d 保留构造函数初始的
+  `0x5a 0xa5`，类别 1..0x18 才会改成 `0x46 0xb9`），等待响应类型 5。
+* 擦除：握手续接发送 5 字节 `03 <blocks_hi> 00 5a a5`：
+  * 对 BSL<0x73、BSL 0x73 且 minor<0xd、BSL 0x74 且 minor<3，参考大小
+    取型号表的 `code` 字段；较新 BSL 取 `(status[16] & 0xfe) * 0x100`
+    （即当前选项划分的代码区大小）。
+  * 若所需擦除大小超过参考大小，字节 1 填
+    `ceil((erase_size - code_size) / 512)`；否则字节 1 为 0。普通代码镜像
+    下即为 `03 00 00 5a a5`，镜像延伸进 EEPROM 时为 `03 01 00 5a a5`；
+    stcgal 的 `erase_flash()` 用 `erase_size <= flash_size` 选择 `00`/`01`，
+    在 STC8H8K64U 默认划分下与官方一致。
+* 烧写块（`FUN_00441c90`，1a0>=3）：
+  * 块大小 `this+0x110`：1a0>=2 的 STC8H/STC8G/STC8A-D4/STC8F 等为
+    `0x40`（64 字节），stcgal 继承的 `Stc15AProtocol.PROGRAM_BLOCKSIZE=64`
+    正好一致。
+  * BSL `0x72..0x74`：块头 5 字节 `[cmd, addr_hi, addr_lo, 5a, a5]`，
+    `cmd` 首块为 `0x02|0x20=0x22`，后续为 `0x02`（若 `this+0x3e !=0` 且
+    地址<0x10000 还会带 `0x10`；STC8H8K64U UART 路径 `this+0x3e=0`）。
+    响应为类型 `0x02` 且第二字节 `'T'`。
+  * BSL `>=0x75`：块头改为 5 字节 `[cmd, addr[15:8], addr[7:0],
+    addr[31:24], addr[23:16]]`，不再发送 `5a a5`；stcgal 目前只实现了
+    BSL<0x75 的格式。
+  * `FUN_00441c90` 在数据块之后最多再发送由 `FUN_00448e70` 生成的 `'Z'`
+    记录（命令仍为 `0x02`）；普通代码烧写没有记录，且**不发送** 0x07
+    结束包。旧 stcgal 的 0x07 finish 包已按官方行为在 STC8D/STC8G 中关闭。
+
+### 8.6 选项写入包
+
+`FUN_00442420` 对 STC8H8K64U（category 0x3d，BSL>=0x72）发送：
+
+```
+04 00 00 5a a5 <FUN_0044a090 返回的 40 字节 payload>
+```
+
+等待响应 `04 54`。与 stcgal `Stc15Protocol.program_options()` 的帧头及
+40 字节 payload 完全一致；`build_options_stc8h8k64u()` 的默认 payload
+已在前文逐字节验证。对旧 BSL 0x72/0x73 minor<2，官方在发送 04 选项包前
+还会先发送 `07` 用户密钥包；stcgal 不支持用户密钥，因此保持不发送。
+
+## 9. 复现 Ghidra 分析
 
 `doc/reverse-engineering/ghidra/` 放了本次使用的 Ghidra headless 脚本：
 

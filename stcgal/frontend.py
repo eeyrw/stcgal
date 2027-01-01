@@ -70,11 +70,9 @@ class StcGal:
         elif opts.protocol == "stc8d":
             self.protocol = Stc8dProtocol(opts.port, opts.handshake, opts.baud, round(opts.trim * 1000))
         elif opts.protocol == "stc8g":
-            """FIXME Ugly hack, but works until I fully implement the STC8G protocol"""
-            if opts.trim < 27360:
-                self.protocol = Stc8dProtocol(opts.port, opts.handshake, opts.baud, round(opts.trim * 1000))
-            else:
-                self.protocol = Stc8gProtocol(opts.port, opts.handshake, opts.baud, round(opts.trim * 1000))
+            # STC8G shares the BSL-version-dependent calibration and option
+            # handling of the STC8D protocol.
+            self.protocol = Stc8gProtocol(opts.port, opts.handshake, opts.baud, round(opts.trim * 1000))
         elif opts.protocol == "usb15":
             self.protocol = StcUsb15Protocol()
         else:

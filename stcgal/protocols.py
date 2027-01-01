@@ -1500,6 +1500,9 @@ class Stc15AProtocol(Stc12Protocol):
 class Stc15Protocol(Stc15AProtocol):
     """Protocol handler for later STC 15 series"""
 
+    SEND_WRITE_FINISH = True
+    """whether to send the legacy 0x07 write-finish packet"""
+
     def __init__(self, port, handshake, baud, trim):
         Stc15AProtocol.__init__(self, port, handshake, baud, trim)
 
@@ -1774,8 +1777,10 @@ class Stc15Protocol(Stc15AProtocol):
             self.progress_cb(i, self.PROGRAM_BLOCKSIZE, len(data))
         self.progress_cb(len(data), self.PROGRAM_BLOCKSIZE, len(data))
 
-        # BSL 7.2+ needs a write finish packet according to dumps
-        if self.bsl_version >= 0x72:
+        # BSL 7.2+ needs a write finish packet according to dumps.
+        # STC-ISP v6.96S does not send it for the STC8D/STC8G/STC8H
+        # families; those override this flag below.
+        if self.SEND_WRITE_FINISH and self.bsl_version >= 0x72:
             print("Finishing write: ", end="")
             sys.stdout.flush()
             packet = bytes([0x07, 0x00, 0x00, 0x5a, 0xa5])
@@ -2203,6 +2208,10 @@ class Stc8Protocol(Stc15Protocol):
 class Stc8dProtocol(Stc8Protocol):
     """Protocol handler for STC8A8K64D4 series"""
 
+    # FUN_00441c90 in STC-ISP v6.96S ends directly after the data blocks
+    # (and optional Z records); no 0x07 finish command is sent.
+    SEND_WRITE_FINISH = False
+
     def __init__(self, port, handshake, baud, trim):
         Stc8Protocol.__init__(self, port, handshake, baud, trim)
 
@@ -2227,11 +2236,259 @@ class Stc8dProtocol(Stc8Protocol):
                 self.split_code = split_point;
                 self.split_eeprom = self.model.total - self.split_code;
 
+    @staticmethod
+    def _calibration_counts(response, count, message):
+        """Extract ``count`` big-endian u16 calibration counters."""
+        if len(response) < 2 + 2 * count or response[0] != 0x00:
+            raise StcProtocolException(message)
+        return struct.unpack(">" + "H" * count,
+                             response[2:2 + 2 * count])
+
+    @staticmethod
+    def _interpolate_calibration_trim(scaled_target, low, high, shift):
+        """Interpolate a trim value like STC-ISP's calibration routines.
+
+        STC-ISP divides the count difference by 2**shift (128 for the
+        compact BSL<0x74 protocol and 256 for the newer protocol) and then
+        divides the target offset by that step.  Clamp the result to the
+        8-bit trim range.
+        """
+        if high <= low:
+            return 0 if scaled_target <= low else 0xff
+        step = max(1, (high - low) >> shift)
+        value = (scaled_target - low) // step
+        if value < 0:
+            return 0
+        if value > 0xff:
+            return 0xff
+        return value
+
+    @staticmethod
+    def _best_calibration_trim(freqs, scaled_target):
+        """Return the index of the counter closest to the scaled target."""
+        best_index = 0
+        best_diff = abs(freqs[0] - scaled_target)
+        for index, freq in enumerate(freqs[1:], 1):
+            diff = abs(freq - scaled_target)
+            if diff < best_diff:
+                best_index = index
+                best_diff = diff
+        return best_index
+
+    def _send_calibration_round(self, packet, epilogue_len=0):
+        """Send one calibration challenge round and read its response."""
+        self.write_packet(packet, epilogue_len)
+        self.pulse(b"\xfe", timeout=1.0)
+        response = self.read_packet()
+        if len(response) < 2 or response[0] != 0x00:
+            raise StcProtocolException("incorrect magic in handshake packet")
+        return response
+
+    def _calibrate_compact(self, user_speed):
+        """Calibrate using FUN_0043f210 (BSL versions older than 7.4).
+
+        The compact protocol measures two ranges (0x00 and 0x80) with
+        trims 0x00/0x80 in round 1, then refines three consecutive trim
+        values across four consecutive sub-ranges in round 2.
+        """
+        target = int(round(user_speed))
+        baud = self.baud_handshake
+
+        print("Target frequency: ", end="")
+        sys.stdout.flush()
+        packet = bytes([0x00, 0x05])
+        packet += bytes([0x00, 0x00, 0x80, 0x00])
+        packet += bytes([0x00, 0x80, 0x80, 0x80])
+        packet += bytes([0xFF, 0x00])
+        response = self._send_calibration_round(packet, epilogue_len=12)
+        counts = self._calibration_counts(
+            response, 5, "range calibration data missing")
+        freqs = [count * baud for count in counts]
+
+        # Select the coarse trim range.  The fifth (maximum) counter is
+        # used to decide whether the upper 0x80 range is needed.
+        trim_range = 0
+        if (freqs[4] < target or
+                (target < freqs[0] and freqs[4] < target * 2)):
+            trim_range = 1
+        low = freqs[trim_range * 2]
+        high = freqs[trim_range * 2 + 1]
+
+        # Search for a clock divider that puts the scaled target inside
+        # the selected coarse range.
+        divider = 1
+        scaled_target = target
+        while low > scaled_target and divider < 0x40:
+            divider += 1
+            scaled_target += target
+
+        center = 0
+        if low <= scaled_target:
+            center = self._interpolate_calibration_trim(
+                scaled_target, low, high, 7)
+
+        # STC-ISP clamps the divider to 15 before programming the MCU.
+        if divider >= 0x10:
+            divider = 0x0f
+        center = max(1, min(0xfe, center))
+        range_base = 0x80 if trim_range else 0x00
+
+        attempts = 0
+        while True:
+            packet = bytearray([0x00, 0x0c])
+            for adjust in ((center - 1) & 0xff, center,
+                           (center + 1) & 0xff):
+                for subrange in range(4):
+                    packet += bytes([adjust,
+                                     (range_base + subrange) & 0xff])
+            packet = bytes(packet)
+            response = self._send_calibration_round(packet, epilogue_len=19)
+            counts = self._calibration_counts(
+                response, 12, "trim calibration data missing")
+            freqs = [count * baud for count in counts]
+            attempts += 1
+
+            if attempts > 5:
+                break
+            scaled_target = target * divider
+            if freqs[11] < scaled_target:
+                if center >= 0xfe:
+                    break
+                center += 2
+            elif scaled_target < freqs[0]:
+                if center <= 1:
+                    break
+                center -= 2
+            else:
+                break
+            center = max(1, min(0xfe, center))
+
+        scaled_target = target * divider
+        best = self._best_calibration_trim(freqs, scaled_target)
+        self.trim_value = (packet[2 + 2 * best],
+                           (packet[3 + 2 * best] & 0x03) + range_base)
+        self.trim_frequency = freqs[best] // divider
+        self.trim_divider = divider
+
+    def _calibrate_modern(self, user_speed):
+        """Calibrate using FUN_0043f730 (BSL versions 7.4 and newer).
+
+        Round 1 measures four ranges 0x00/0x10/0x20/0x30 with trims
+        0x00/0xff.  Round 2 refines twelve consecutive trims (center-7
+        through center+4) in the selected range.
+        """
+        target = int(round(user_speed))
+        baud = self.baud_handshake
+
+        print("Target frequency: ", end="")
+        sys.stdout.flush()
+        packet = bytes([0x00, 0x08])
+        packet += bytes([0x00, 0x00, 0xFF, 0x00])
+        packet += bytes([0x00, 0x10, 0xFF, 0x10])
+        packet += bytes([0x00, 0x20, 0xFF, 0x20])
+        packet += bytes([0x00, 0x30, 0xFF, 0x30])
+        response = self._send_calibration_round(packet)
+        counts = self._calibration_counts(
+            response, 8, "range calibration data missing")
+        freqs = [count * baud for count in counts]
+
+        # Search for a divider whose scaled target falls into one of the
+        # measured ranges.  The official tool searches up to 64 and then
+        # clamps the stored divider to 15.
+        divider = 1
+        scaled_target = target
+        trim_range = 0
+        center = 0
+        found = False
+        while True:
+            c0, c1, c2, c3, c4, c5, c6, c7 = freqs
+            if c0 <= scaled_target <= c1:
+                trim_range = 0
+                center = self._interpolate_calibration_trim(
+                    scaled_target, c0, c1, 8)
+                found = True
+            elif c2 <= scaled_target <= c3:
+                trim_range = 1
+                center = self._interpolate_calibration_trim(
+                    scaled_target, c2, c3, 8)
+                found = True
+            elif scaled_target < c4:
+                pass
+            elif scaled_target <= c5:
+                trim_range = 2
+                center = self._interpolate_calibration_trim(
+                    scaled_target, c4, c5, 8)
+                found = True
+            elif scaled_target >= c6:
+                trim_range = 3
+                center = self._interpolate_calibration_trim(
+                    scaled_target, c6, c7, 8)
+                found = True
+            else:
+                # Gap between the upper bound of range 2 and the lower
+                # bound of range 3: pick the nearer boundary.
+                if c6 - scaled_target < scaled_target - c5:
+                    trim_range = 3
+                    center = 0
+                else:
+                    trim_range = 2
+                    center = 0xff
+                found = True
+
+            if found or divider >= 0x40:
+                break
+            divider += 1
+            scaled_target += target
+
+        if not found:
+            trim_range = 0
+            center = 0
+
+        if divider >= 0x10:
+            divider = 0x0f
+        center = max(7, min(0xfb, center))
+        range_byte = (trim_range & 0x03) << 4
+
+        attempts = 0
+        while True:
+            packet = bytearray([0x00, 0x0c])
+            for offset in range(-7, 5):
+                packet += bytes([(center + offset) & 0xff, range_byte])
+            packet = bytes(packet)
+            response = self._send_calibration_round(packet)
+            counts = self._calibration_counts(
+                response, 12, "trim calibration data missing")
+            freqs = [count * baud for count in counts]
+            attempts += 1
+
+            if attempts > 5:
+                break
+            scaled_target = target * divider
+            if scaled_target > freqs[11]:
+                if center >= 0xfb:
+                    break
+                center += 5
+            elif scaled_target < freqs[0]:
+                if center <= 7:
+                    break
+                center -= 8
+            else:
+                break
+            center = max(7, min(0xfb, center))
+
+        scaled_target = target * divider
+        best = self._best_calibration_trim(freqs, scaled_target)
+        self.trim_value = (packet[2 + 2 * best],
+                           packet[3 + 2 * best])
+        self.trim_frequency = freqs[best] // divider
+        self.trim_divider = divider
+
     def choose_range(self, packet, response, target_count):
-        """Choose appropriate trim value mean for next round from challenge
-        responses."""
+        """Legacy helper for selecting a coarse trim range.
 
-
+        Kept for API compatibility; :meth:`calibrate` now mirrors the
+        official STC-ISP algorithms directly.
+        """
         challenge_data = packet[2:]
         calib_data = response[2:]
         calib_len = response[1]
@@ -2245,15 +2502,13 @@ class Stc8dProtocol(Stc8Protocol):
             if ((count_a <= target_count and count_b >= target_count)):
                 target_trim = round(
                     (target_count - count_a) * (trim_b - trim_a) / (count_b - count_a) + trim_a)
-                # target_trim will be set at the center of packet in the 2nd calibration
                 if target_trim < 6 or target_trim > 255 - 5:
                     raise StcProtocolException("frequency trimming failed")
                 return (target_trim, trim_range)
         return None
 
     def choose_trim(self, packet, response, target_count):
-        """Choose best trim for given target count from challenge
-        responses."""
+        """Legacy helper for selecting the best trim value."""
         calib_data = response[2:]
         challenge_data = packet[2:]
         calib_len = response[1]
@@ -2272,64 +2527,30 @@ class Stc8dProtocol(Stc8Protocol):
             raise StcProtocolException("frequency trimming failed")
         return best
 
-
     def calibrate(self):
-        """Calibrate selected user frequency frequency and switch to selected baudrate."""
+        """Calibrate selected user frequency and switch to transfer baudrate.
 
-        # handle uncalibrated chips
+        STC-ISP v6.96S selects the calibration algorithm based on the BSL
+        version for the STC8H/STC8G/STC8A-D4/STC32 families:
+        BSL < 0x74 uses FUN_0043f210, BSL >= 0x74 uses FUN_0043f730.
+        """
         if self.mcu_clock_hz == 0 and self.trim_frequency <= 0:
             raise StcProtocolException(
                 "uncalibrated, please provide a trim value")
 
-        # determine target counter
         user_speed = self.trim_frequency
         if user_speed <= 0:
             user_speed = self.mcu_clock_hz
-        target_user_count = round(user_speed / self.baud_handshake)
 
-        # calibration, round 1
-        print("Target frequency: ", end="")
-        sys.stdout.flush()
-        packet = bytes([0x00, 0x08])
-        packet += bytes([0x00, 0x00, 0xFF, 0x00])
-        packet += bytes([0x00, 0x10, 0xFF, 0x10])
-        packet += bytes([0x00, 0x20, 0xFF, 0x20])
-        packet += bytes([0x00, 0x30, 0xFF, 0x30])
-        self.write_packet(packet)
-        self.pulse(b"\xfe", timeout=1.0)
-        response = self.read_packet()
-        if len(response) < 2 or response[0] != 0x00:
-            raise StcProtocolException("incorrect magic in handshake packet")
+        if self.bsl_version < 0x74:
+            self._calibrate_compact(user_speed)
+        else:
+            self._calibrate_modern(user_speed)
 
-        # select ranges and trim values
-        for divider in range(1, 6):
-            user_trim = self.choose_range(
-                packet, response, target_user_count * divider)
-            if user_trim is not None:
-                self.trim_divider = divider
-                break
-        if user_trim is None:
-            raise StcProtocolException("frequency trimming unsuccessful")
-
-        # calibration, round 2
-        packet = bytes([0x00, 0x0C])
-        for i in range(-6, 6):
-            packet += bytes([user_trim[0] + i, user_trim[1]])
-        self.write_packet(packet)
-        self.pulse(b"\xfe", timeout=1.0)
-        response = self.read_packet()
-        if len(response) < 2 or response[0] != 0x00:
-            raise StcProtocolException("incorrect magic in handshake packet")
-
-        # select final values
-        user_trim, user_count = self.choose_trim(
-            packet, response, target_user_count * self.trim_divider)
-        self.trim_value = user_trim
-        self.trim_frequency = round(
-            user_count * self.baud_handshake/self.trim_divider)
         print("Target %.03f MHz" % (user_speed / 1E6))
         print("Adjusted frequency: %.03f MHz(%.03f%%)" % (
-            (self.trim_frequency / 1E6), (self.trim_frequency*100/user_speed-100)))
+            (self.trim_frequency / 1E6),
+            (self.trim_frequency * 100 / user_speed - 100)))
 
         # switch to programming frequency
         print("Switching to %d baud: " % self.baud_transfer, end="")
@@ -2337,10 +2558,10 @@ class Stc8dProtocol(Stc8Protocol):
         packet = bytes([0x01, 0x00, 0x00])
         bauds = self.baud_transfer * 4
         packet += struct.pack(">H", round(65536 - 24E6 / bauds))
-        packet += bytes([user_trim[1], user_trim[0]])
-        # iap_wait = self.get_iap_delay(24E6)
-        iap_wait = 0x98  # iap_wait for "STC8A8K64D4"
-        packet += bytes([iap_wait])
+        packet += bytes([self.trim_value[1], self.trim_value[0]])
+        # STC8A8K64D4/STC8H8K64U use a fixed 24 MHz programming clock;
+        # FUN_0043c1f0() returns 0x98 for this category.
+        packet += bytes([0x98])
         self.write_packet(packet)
         response = self.read_packet()
         if len(response) < 1 or response[0] != 0x01:
@@ -2369,76 +2590,3 @@ class Stc8gProtocol(Stc8dProtocol):
 
     def __init__(self, port, handshake, baud, trim):
         Stc8dProtocol.__init__(self, port, handshake, baud, trim)
-
-    def calibrate(self):
-        """Calibrate selected user frequency frequency and switch to selected baudrate."""
-
-        # handle uncalibrated chips
-        if self.mcu_clock_hz == 0 and self.trim_frequency <= 0:
-            raise StcProtocolException(
-                "uncalibrated, please provide a trim value")
-
-        # determine target counter
-        user_speed = self.trim_frequency
-        if user_speed <= 0:
-            user_speed = self.mcu_clock_hz
-        target_user_count = round(user_speed / self.baud_handshake)
-
-        # calibration, round 1
-        print("Target frequency: ", end="")
-        sys.stdout.flush()
-        packet = bytes([0x00, 0x05])
-        packet += bytes([0x00, 0x00, 0x80, 0x00])
-        packet += bytes([0x00, 0x80, 0x80, 0x80])
-        packet += bytes([0xFF, 0x00])
-        self.write_packet(packet, 12)
-        self.pulse(b"\xfe", timeout=1.0)
-        response = self.read_packet()
-        if len(response) < 2 or response[0] != 0x00:
-            raise StcProtocolException("incorrect magic in handshake packet")
-
-        # select ranges and trim values
-        for divider in range(1, 6):
-            user_trim = self.choose_range(
-                packet, response, target_user_count * divider)
-            if user_trim is not None:
-                self.trim_divider = divider
-                break
-        if user_trim is None:
-            raise StcProtocolException("frequency trimming unsuccessful")
-
-        # calibration, round 2
-        packet = bytes([0x00, 0x0C])
-        for i in range(-6, 6):
-            packet += bytes([user_trim[0] + i, user_trim[1]])
-        self.write_packet(packet, 19)
-        self.pulse(b"\xfe", timeout=1.0)
-        response = self.read_packet()
-        if len(response) < 2 or response[0] != 0x00:
-            raise StcProtocolException("incorrect magic in handshake packet")
-
-        # select final values
-        user_trim, user_count = self.choose_trim(
-            packet, response, target_user_count * self.trim_divider)
-        self.trim_value = user_trim
-        self.trim_frequency = round(
-            user_count * self.baud_handshake/self.trim_divider)
-        print("Target %.03f MHz" % (user_speed / 1E6))
-        print("Adjusted frequency: %.03f MHz(%.03f%%)" % (
-            (self.trim_frequency / 1E6), (self.trim_frequency*100/user_speed-100)))
-
-        # switch to programming frequency
-        print("Switching to %d baud: " % self.baud_transfer, end="")
-        sys.stdout.flush()
-        packet = bytes([0x01, 0x00, 0x00])
-        bauds = self.baud_transfer * 4
-        packet += struct.pack(">H", round(65536 - 24E6 / bauds))
-        packet += bytes([user_trim[1], user_trim[0]])
-        # iap_wait = self.get_iap_delay(24E6)
-        iap_wait = 0x98  # iap_wait for "STC8A8K64D4"
-        packet += bytes([iap_wait])
-        self.write_packet(packet)
-        response = self.read_packet()
-        if len(response) < 1 or response[0] != 0x01:
-            raise StcProtocolException("incorrect magic in handshake packet")
-        self.ser.baudrate = self.baud_transfer

@@ -2154,7 +2154,10 @@ class Stc8Protocol(Stc15Protocol):
         sys.stdout.flush()
 
         arg1, arg2 = self._erase_arguments(erase_size)
-        packet = bytes([0x03, arg1, arg2, 0x5a, 0xa5])
+        if self.bsl_version >= 0x72:
+            packet = bytes([0x03, arg1, arg2, 0x5a, 0xa5])
+        else:
+            packet = bytes([0x03, arg1])
         self.write_packet(packet)
         response = self.read_packet()
         if len(response) < 1 or response[0] != 0x03:

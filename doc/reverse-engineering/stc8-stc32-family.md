@@ -318,7 +318,8 @@ category 分三类分支：
   第 5/6 字节；`iap = FUN_0043c1f0()`（category>=0x35 为
   `min(63, (clock+500000)//1000000) | 0x80`，否则按频率阈值 0x87..0x80）。
   `stcgal` 精确复现该包格式。
-* 擦除（`FUN_00441320`）：`03 <arg1> <arg2> 5a a5`。
+* 擦除（`FUN_00441320`）：BSL>=0x72 为 `03 <arg1> <arg2> 5a a5`；
+  BSL<0x72 为短包 `03 <arg1>`（随后/之前由握手的 `05` 指令触发）。
   * 旧 BSL 语义：BSL<0x73，或 BSL=0x73 且 minor<0x0d，或 BSL=0x74 且
     minor<3 时，取型号表 `code` 为参考，`arg1 =
     ceil((size-code)/512)&0xff`，`arg2=0`（`this+0x17c` 为完整 status[22]）。

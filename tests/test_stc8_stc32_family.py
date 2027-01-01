@@ -409,6 +409,15 @@ class Stc8ProtocolWireFormatTests(unittest.TestCase):
             protocol.erase_flash(65536, 65024)
         self.assertEqual(protocol.written[0][0], bytes([0x03, 1, 0, 0x5a, 0xa5]))
 
+        # BSL < 0x72 uses the short two-byte erase packet.
+        protocol = self.make_protocol(0xf628, bsl_version=0x71)
+        protocol.status_packet = bytes([0] * 16 + [0xfe])
+        protocol.code_data = b"\x00" * 65536
+        protocol.responses = [bytes([0x03]) + bytes(range(7))]
+        with patch("sys.stdout", new=io.StringIO()):
+            protocol.erase_flash(65536, 65024)
+        self.assertEqual(protocol.written[0][0], bytes([0x03, 1]))
+
     def test_uart_program_header_bits_and_ff_skip(self):
         protocol = self.make_protocol(0xf7e3, bsl_version=0x75)
         protocol.responses = [bytes([0x02, 0x54])] * 3

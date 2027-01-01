@@ -204,6 +204,10 @@ $ ./stcgal.py -P stc15 -o clock_source=external hello.bin
 ```cpu_core_voltage```        | low/mid/high      | STC15W+             | CPU核心电压( 低：~2.7V, mid: ~3.3V, 高：~3.6V)
 ```epwm_open_drain```         | true/false        | STC8                | 上电复位后，对EPWM引脚使用漏极开路引脚模式
 ```program_eeprom_split```    | 512 - 65024       | STC8A8 w/ 64 KB     | 选择代码闪存和EEPROM闪存之间的划分（以512字节块为单位）
+```usb_isp_enabled```         | true/false        | STC8H8K64U          | 下次下载使能 USB-ISP 模式
+```usb_ice_enabled```         | true/false        | STC8H8K64U          | 使用 USB 端口进行 ICE（false 为 COM 端口）
+```usb_auto_calibration```    | true/false        | STC8H8K64U          | 使能 USB 自动校准
+```com_ice_port```            | 0...3             | STC8H8K64U          | COM-ICE 端口选择索引
 
 ### 频率微调
 

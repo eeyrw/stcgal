@@ -206,6 +206,10 @@ Option key                    | Possible values   | Protocols/Models    | Descri
 ```cpu_core_voltage```        | low/mid/high      | STC15W+             | CPU core voltage (low: ~2.7V, mid: ~3.3V, high: ~3.6V)
 ```epwm_open_drain```         | true/false        | STC8                | Use open-drain pin mode for EPWM pins after power-on reset
 ```program_eeprom_split```    | 512 - 65024       | STC8A8 w/ 64 KB     | Select split between code flash and EEPROM flash (in 512 byte blocks)
+```usb_isp_enabled```         | true/false        | STC8H8K64U          | Enable USB-ISP mode for next download
+```usb_ice_enabled```         | true/false        | STC8H8K64U          | Use USB port for ICE (false: COM port)
+```usb_auto_calibration```    | true/false        | STC8H8K64U          | Enable USB auto calibration
+```com_ice_port```            | 0...3             | STC8H8K64U          | COM-ICE port selection index
 
 ### Frequency trimming
 

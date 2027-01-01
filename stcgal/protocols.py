@@ -35,6 +35,7 @@ from stcgal.options import Stc12AOption
 from stcgal.options import Stc15Option
 from stcgal.options import Stc15AOption
 from stcgal.options import Stc8Option
+from stcgal.options import Stc8h8k64uOption
 from abc import ABC
 from abc import abstractmethod
 import functools
@@ -401,6 +402,7 @@ class StcAutoProtocol(StcBaseProtocol):
                              ("stc8g", r"STC8H1K\d\d$"),
                              ("stc8g", r"STC8G"),
                              ("stc8d", r"STC8H"),
+                             ("stc8d", r"AI8H"),
                              ("stc8d", r"STC32"),
                              ("stc8d", r"STC8A8K\d\dD\d"),
                              ("stc8", r"STC8\D")]
@@ -2005,7 +2007,12 @@ class Stc8Protocol(Stc15Protocol):
             raise StcProtocolException("invalid options in status packet")
 
         # create option state
-        self.options = Stc8Option(status_packet[9:12] + status_packet[15:17])
+        if self.model.magic in (0xf784, 0x7784):
+            # STC8H8K64U: option layout confirmed from STC-ISP v6.96S
+            # (descriptor table category 0x3d and builder FUN_0044a090)
+            self.options = Stc8h8k64uOption(status_packet)
+        else:
+            self.options = Stc8Option(status_packet[9:12] + status_packet[15:17])
         self.options.print()
 
     def initialize_status(self, packet):
@@ -2119,8 +2126,57 @@ class Stc8Protocol(Stc15Protocol):
             raise StcProtocolException("incorrect magic in handshake packet")
         self.ser.baudrate = self.baud_transfer
 
+    def build_options_stc8h8k64u(self):
+        """Build option payload as STC-ISP v6.96S does for STC8H8K64U.
+
+        This is a port of FUN_0044a090 (category 0x3d, flags 0x1ec2db) in
+        the official STC-ISP v6.96S executable.  Defaults for the RS485
+        control bytes (opt[16..18] == 0xff) reproduce the historical
+        stcgal behaviour: payload[3] = payload[6] = 0, payload[1] =
+        payload[7] = 0xff.
+        """
+        opt = self.options.get_msr()
+        packet = bytearray([0xff] * 40)
+
+        packet[1] = opt[17]
+        packet[3] = ((~opt[16]) & 0x02) << 3
+        packet[6] = ((~opt[16]) & 0x04) << 2
+        packet[7] = opt[18]
+
+        packet[21] = opt[10]
+        packet[22] = 0  # user key length (no key support in stcgal)
+        packet[24:28] = struct.pack(">I", self.trim_frequency)
+        packet[28] = self.trim_value[0]
+        packet[29] = self.trim_value[1]
+        packet[30] = self.trim_divider
+
+        packet[31] = opt[13]
+        value = ((opt[14] | 0xec) ^ 0x02) & 0xff
+        if (opt[16] & 0x01) == 0:
+            value &= 0xfb
+        if self.options.password_protected:
+            value &= 0xf7
+        packet[32] = value
+
+        packet[34] = opt[4] | 0x20
+        packet[35] = opt[5]
+        packet[36] = opt[0]
+
+        value = opt[1]
+        # Early STC8H8K64U BSL versions invert the RESET pin option bit.
+        if self.bsl_version < 0x74:
+            value ^= 0x10
+        packet[37] = value
+
+        packet[38] = opt[2] | 0x80
+        packet[39] = opt[3]
+        return bytes(packet)
+
     def build_options(self):
         """Build a packet of option data from the current configuration."""
+
+        if isinstance(self.options, Stc8h8k64uOption):
+            return self.build_options_stc8h8k64u()
 
         msr = self.options.get_msr()
         packet = 40 * bytearray([0xff])
@@ -2293,6 +2349,8 @@ class Stc8dProtocol(Stc8Protocol):
 
     def build_options(self):
         """Build a packet of option data from the current configuration."""
+        if isinstance(self.options, Stc8h8k64uOption):
+            return self.build_options_stc8h8k64u()
         msr = self.options.get_msr()
         packet = 40 * bytearray([0xff])
         packet[3] = 0x00

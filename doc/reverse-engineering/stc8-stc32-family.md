@@ -273,6 +273,9 @@ category 分三类分支：
 * 第二轮 26 字节 `00 0C` + 12 对：trim `center-7..center+4`，范围字节
   `range<<4`；中心钳位 `7..0xfb`；divider 搜索最多 0x40 后钳位 15；
   插值步长 `(high-low)>>8`；最多 6 次重试，中心 ±5/±8。
+* 范围间隙（range2 上限 `c5` 与 range3 下限 `c6` 之间）只有在
+  `c7*divider//(divider+1) < target*divider` 时才接受；此时选择较近的
+  边界（range3/trim=0 或 range2/trim=0xff），否则继续增大 divider。
 * category 特殊：
   * 0x54 STC32F：第一轮和第二轮首字节改为 `0x10`（类型 nibble 仍为 0）。
   * 0x59 STC32G144K246：第一轮最后一个范围 `0x30` 改为 `0x20`
@@ -301,20 +304,43 @@ category 分三类分支：
 > 无动态校准，且烧写命令位为 `32/12/02`。
 
 
+* 状态解析同时记录 `program_clock_hz = (status[13]<<8 | status[14]) *
+  baud_handshake`（`FUN_004447e0`/`FUN_00444ca0` 写入 `this+0x114`，
+  通常是约 24 MHz 的编程时钟参考），并在 `this+0x17c` 保存完整
+  `status[22]`（不是只取低 4 位）。
 * 握手：STC8/STC32 默认类别 BSL>=0x72 发送 `05 00 00 5a a5`；响应类型
   `05`，低 4 位匹配。
-* 擦除：`03 <blocks_hi> 00 5a a5`。参考代码区大小在旧 BSL 取型号表
-  `code`，新 BSL 取 `(status[16]&0xfe)*0x100`；若镜像超过代码区，则
-  `blocks_hi = ceil((erase_size-code_size)/512)`；普通镜像为 0。
-  STC32 大于 64 KiB 的镜像按实际长度和代码区判断。
-* 烧写块：
+* 波特率切换（`FUN_00440110`）：所有 STC8/STC32 型号满足
+  `(flags>>9)&7 == 1`，因此实际只写包字节 0..4 和 7：
+  `[01, 6b0, 6b1, reload_hi, reload_lo, <residual 5>, <residual 6>, iap]`。
+  `6b0/6b1` 在 STC8/32 校准流程中保持 0；`reload = round(program_clock_hz /
+  (4*baud))` 的 16 位补码；字节 5/6 官方不赋值，保留最后一轮校准挑战包的
+  第 5/6 字节；`iap = FUN_0043c1f0()`（category>=0x35 为
+  `min(63, (clock+500000)//1000000) | 0x80`，否则按频率阈值 0x87..0x80）。
+  `stcgal` 精确复现该包格式。
+* 擦除（`FUN_00441320`）：`03 <arg1> <arg2> 5a a5`。
+  * 旧 BSL 语义：BSL<0x73，或 BSL=0x73 且 minor<0x0d，或 BSL=0x74 且
+    minor<3 时，取型号表 `code` 为参考，`arg1 =
+    ceil((size-code)/512)&0xff`，`arg2=0`（`this+0x17c` 为完整 status[22]）。
+  * 新 BSL 且 category 为 0x4c/0x59（STC32G12K128/STC32G144K246）：
+    按镜像开头连续 `0xff` 的页数设置 `arg1/arg2`：
+    `pages = (leading_ff & 0xfffe00)>>8`，`arg1=pages>>8`，`arg2=pages&0xff`
+    （即 `leading_ff>>16`/`leading_ff>>8`）。
+  * 新 BSL 其他类别：参考代码区 `code_ref=(status[16]&0xfe)*0x100`，
+    `arg1 = ceil((size-code_ref)/512)&0xff`。
+  * 响应 8 字节 `03 <UID 7 bytes>`。
+* 烧写块（`FUN_00441c90`）：
   * 块大小 `this+0x110`：1a0>=2（STC8/32）为 **64 字节**。
+  * 普通模式（`param_1 & 0xc0 == 0`）且 BSL>=0x72：全 `0xff` 的块直接
+    跳过，不发送也不等待响应（旧 BSL 或非普通模式仍发送）。
+  * 命令字节从 `0x02` 起：首块置 `0x20`（`0x22`），后续清除；category
+    0x4c/0x59 且偏移 `<0x10000` 时置 `0x10`（首块 `0x32`，64 KiB 内后续
+    `0x12`），其余保持 `0x02`/`0x22`。
   * BSL 0x72..0x74：5 字节头
-    `[cmd, addr[15:8], addr[7:0], 5a, a5]`；首块 cmd=`0x22`，后续
-    `0x02`。
+    `[cmd, addr[15:8], addr[7:0], 5a, a5]`。
   * BSL >=0x75：5 字节头
     `[cmd, addr[15:8], addr[7:0], addr[31:24], addr[23:16]]`，不再带
-    `5a a5`。`stcgal` 已在 `Stc15Protocol.program_flash()` 中实现。
+    `5a a5`。
   * 响应 `02 54`。官方 `FUN_00441c90` 数据块之后不发 `0x07` finish；
     `Stc8Protocol/Stc8dProtocol/Stc8gProtocol` 已关闭旧 finish 包。
 * 选项包：40/41 字节 payload 经 `04 00 00 5a a5` 发送，响应 `04 54`。

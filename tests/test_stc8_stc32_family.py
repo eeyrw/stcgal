@@ -361,10 +361,113 @@ class Stc8Stc32CalibrationTests(unittest.TestCase):
         protocol.progress_cb = lambda *args: None
         protocol.program_flash(bytes(128))
         self.assertEqual(len(protocol.written), 2)
+        # STC32G12K128 is category 0x4c: 0x10 marks offsets below 64 KiB.
         self.assertEqual(protocol.written[0][0][:5],
-                         bytes([0x22, 0x00, 0x00, 0x00, 0x00]))
+                         bytes([0x32, 0x00, 0x00, 0x00, 0x00]))
         self.assertEqual(protocol.written[1][0][:5],
-                         bytes([0x02, 0x00, 0x40, 0x00, 0x00]))
+                         bytes([0x12, 0x00, 0x40, 0x00, 0x00]))
+
+
+class Stc8ProtocolWireFormatTests(unittest.TestCase):
+    def make_protocol(self, magic, bsl_version=0x74, bsl_minor=4):
+        protocol = RecordingStc8dProtocol(magic, [], bsl_version=bsl_version)
+        protocol.bsl_minor = bsl_minor
+        protocol.progress_cb = lambda *args: None
+        return protocol
+
+    def test_uart_erase_arguments_match_fun_441320(self):
+        # STC8H8K64U (category 0x3d): code reference comes from status[16].
+        protocol = self.make_protocol(0xf784)
+        protocol.status_packet = bytes([0] * 16 + [0xfe])
+        protocol.code_data = b"\x00" * 512
+        protocol.responses = [bytes([0x03]) + bytes(range(7))]
+        with patch("sys.stdout", new=io.StringIO()):
+            protocol.erase_flash(512, 65024)
+        self.assertEqual(protocol.written[0][0], bytes([0x03, 0, 0, 0x5a, 0xa5]))
+        protocol.code_data = b"\x00" * 65536
+        protocol.responses = [bytes([0x03]) + bytes(range(7))]
+        with patch("sys.stdout", new=io.StringIO()):
+            protocol.erase_flash(65536, 65024)
+        self.assertEqual(protocol.written[1][0], bytes([0x03, 1, 0, 0x5a, 0xa5]))
+
+        # STC32G12K128 (category 0x4c): leading 0xff pages give arg1/arg2.
+        protocol = self.make_protocol(0xf7e3)
+        protocol.code_data = b"\xff" * 0x10000 + b"\x00" * 512
+        protocol.responses = [bytes([0x03]) + bytes(range(7))]
+        with patch("sys.stdout", new=io.StringIO()):
+            protocol.erase_flash(len(protocol.code_data), 131072)
+        payload = protocol.written[0][0]
+        self.assertEqual(payload[:5], bytes([0x03, 1, 0, 0x5a, 0xa5]))
+
+        # Old BSL semantics (BSL 7.4 before minor 3) use block count above
+        # the model code size instead of the category-specific arguments.
+        protocol = self.make_protocol(0xf784, bsl_version=0x74, bsl_minor=2)
+        protocol.status_packet = bytes([0] * 16 + [0xfe])
+        protocol.code_data = b"\x00" * 65536
+        protocol.responses = [bytes([0x03]) + bytes(range(7))]
+        with patch("sys.stdout", new=io.StringIO()):
+            protocol.erase_flash(65536, 65024)
+        self.assertEqual(protocol.written[0][0], bytes([0x03, 1, 0, 0x5a, 0xa5]))
+
+    def test_uart_program_header_bits_and_ff_skip(self):
+        protocol = self.make_protocol(0xf7e3, bsl_version=0x75)
+        protocol.responses = [bytes([0x02, 0x54])] * 3
+        data = bytes(128) + b"\xff" * 128 + bytes(64)
+        # 320 bytes = five 64-byte blocks: non-FF, FF skipped, non-FF.
+        protocol.program_flash(data)
+        self.assertEqual(len(protocol.written), 3)
+        headers = [item[0][:5] for item in protocol.written]
+        self.assertEqual(headers[0], bytes([0x32, 0x00, 0x00, 0x00, 0x00]))
+        self.assertEqual(headers[1], bytes([0x12, 0x00, 0x40, 0x00, 0x00]))
+        self.assertEqual(headers[2], bytes([0x12, 0x01, 0x00, 0x00, 0x00]))
+
+    def test_uart_program_does_not_skip_ff_before_bsl_72(self):
+        protocol = self.make_protocol(0xf628, bsl_version=0x71)
+        protocol.responses = [bytes([0x02, 0x54])]
+        protocol.program_flash(b"\x30" * 64)
+        self.assertEqual(protocol.written[0][0][:3],
+                         bytes([0x22, 0x00, 0x00]))
+
+    def test_modern_gap_requires_last_range_condition(self):
+        # 24 MHz target sits in the gap between 20 MHz (c5) and 26 MHz
+        # (c6).  With c7=50 MHz, c7/(divider+1) >= target, so FUN_0043f730
+        # rejects the gap at divider 1 and retries with divider 2.
+        baud = 2400
+        def mhz(value):
+            return int(round(value * 1e6 / baud))
+        round1 = cal_resp([mhz(6), mhz(10), mhz(11), mhz(15),
+                           mhz(16), mhz(20), mhz(26), mhz(50)])
+        round2 = cal_resp([mhz(48)] * 12)
+        protocol = RecordingStc8dProtocol(
+            0xf784, [round1, round2, bytes([0x01])], bsl_version=0x74)
+        with patch("sys.stdout", new=io.StringIO()):
+            protocol.calibrate()
+        self.assertEqual(protocol.trim_divider, 2)
+
+        # With c7=28 MHz, c7/2 = 14 MHz < 24 MHz, so the gap is used.
+        round1 = cal_resp([mhz(6), mhz(10), mhz(11), mhz(15),
+                           mhz(16), mhz(20), mhz(26), mhz(28)])
+        round2 = cal_resp([mhz(24)] * 12)
+        protocol = RecordingStc8dProtocol(
+            0xf784, [round1, round2, bytes([0x01])], bsl_version=0x74)
+        with patch("sys.stdout", new=io.StringIO()):
+            protocol.calibrate()
+        self.assertEqual(protocol.trim_divider, 1)
+
+    def test_baud_switch_uses_status_reference_and_residual_bytes(self):
+        protocol = self.make_protocol(0xf784)
+        status = bytearray(42)
+        status[13:15] = struct.pack(">H", 10058)
+        protocol.baud_handshake = 2400
+        with patch("sys.stdout", new=io.StringIO()):
+            protocol.initialize_status(bytes(status))
+        self.assertEqual(protocol.program_clock_hz, 10058 * 2400)
+        # 24.1392 MHz / (4 * 57600) = 104.77 -> reload 105 = 0xff97.
+        protocol.baud_transfer = 57600
+        packet = protocol._baud_switch_packet(
+            bytes([0, 0, 0, 0, 0, 0x01, 0x3f, 0]))
+        self.assertEqual(packet, bytes([0x01, 0, 0, 0xff, 0x97,
+                                        0x01, 0x3f, 0x98]))
 
 
 if __name__ == "__main__":

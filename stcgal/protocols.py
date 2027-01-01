@@ -2038,6 +2038,11 @@ class Stc8Protocol(Stc15Protocol):
         self.trim_divider = None
         self.reference_voltage = None
         self.mfg_date = ()
+        self.bsl_minor = 0
+        # 24 MHz programming-clock reference measured by the MCU.  The
+        # official tool derives this from status bytes 13/14 multiplied by
+        # the handshake baudrate (see FUN_004447e0/FUN_00444ca0).
+        self.program_clock_hz = 24000000
 
     def initialize_options(self, status_packet):
         """Initialize options"""
@@ -2057,7 +2062,7 @@ class Stc8Protocol(Stc15Protocol):
     def initialize_status(self, packet):
         """Decode status packet and store basic MCU info"""
 
-        if len(packet) < 39:
+        if len(packet) < 40:
             raise StcProtocolException("invalid status packet")
 
         self.mcu_clock_hz, = struct.unpack(">I", packet[1:5])
@@ -2076,8 +2081,18 @@ class Stc8Protocol(Stc15Protocol):
             Utils.decode_packed_bcd(packet[39])
         )
 
+        # The programming clock reference is reported as a 16-bit
+        # count at the handshake baudrate in status bytes 13/14.
+        if len(packet) >= 15:
+            clock_count, = struct.unpack(">H", packet[13:15])
+            if clock_count:
+                self.program_clock_hz = clock_count * self.baud_handshake
+
         bl_version, bl_stepping = struct.unpack("BB", packet[17:19])
         bl_minor = packet[22] & 0x0f
+        # Official FUN_0043cc40 stores the full status byte 22 into
+        # this+0x17c; that value is used by the BSL feature checks.
+        self.bsl_minor = packet[22]
         self.mcu_bsl_version = "%d.%d.%d%s" % (bl_version >> 4, bl_version & 0x0f,
                                                bl_minor, chr(bl_stepping))
         self.bsl_version = bl_version
@@ -2090,6 +2105,115 @@ class Stc8Protocol(Stc15Protocol):
 
     def set_option(self, name, value):
         super().set_option(name, value)
+
+    def _old_erase_bsl(self):
+        """Match the BSL check in FUN_00441320 for old erase semantics."""
+        return (self.bsl_version < 0x73 or
+                (self.bsl_version == 0x73 and self.bsl_minor < 0x0d) or
+                (self.bsl_version == 0x74 and self.bsl_minor < 3))
+
+    @staticmethod
+    def _extra_erase_blocks(size, reference):
+        if size <= reference:
+            return 0
+        return ((size - reference) + 0x1ff) >> 9
+
+    def _erase_arguments(self, erase_size):
+        """Return the two erase argument bytes from FUN_00441320."""
+        size = (len(self.code_data) if self.code_data is not None
+                else erase_size)
+        arg1 = 0
+        arg2 = 0
+        if self._old_erase_bsl():
+            extra = self._extra_erase_blocks(size, self.model.code)
+            arg1 = extra & 0xff
+        else:
+            category = category_for_magic(self.model.magic)
+            if category in (0x4c, 0x59):
+                if self.code_data is not None:
+                    leading_ff = (len(self.code_data) -
+                                  len(self.code_data.lstrip(b"\xff")))
+                else:
+                    leading_ff = 0
+                pages = (leading_ff & 0xfffe00) >> 8
+                arg1 = (pages >> 8) & 0xff
+                arg2 = pages & 0xff
+            else:
+                status = getattr(self, "status_packet", None)
+                if status is not None and len(status) > 16:
+                    code_ref = (status[16] & 0xfe) * 0x100
+                else:
+                    code_ref = self.model.code
+                extra = self._extra_erase_blocks(size, code_ref)
+                arg1 = extra & 0xff
+        return arg1, arg2
+
+    def erase_flash(self, erase_size, flash_size):
+        """Erase the MCU's flash memory using FUN_00441320 arguments."""
+        print("Erasing flash: ", end="")
+        sys.stdout.flush()
+
+        arg1, arg2 = self._erase_arguments(erase_size)
+        packet = bytes([0x03, arg1, arg2, 0x5a, 0xa5])
+        self.write_packet(packet)
+        response = self.read_packet()
+        if len(response) < 1 or response[0] != 0x03:
+            raise StcProtocolException("incorrect magic in erase packet")
+        print("done")
+
+        if len(response) >= 8:
+            self.uid = response[1:8]
+        if not self.uid:
+            raise StcProtocolException("UID is missing")
+
+    def program_flash(self, data):
+        """Program flash using the FUN_00441c90 command/header layout."""
+        category = category_for_magic(self.model.magic)
+        for i in range(0, len(data), self.PROGRAM_BLOCKSIZE):
+            block = data[i:i + self.PROGRAM_BLOCKSIZE]
+            if self.bsl_version >= 0x72 and all(b == 0xff for b in block):
+                self.progress_cb(i, self.PROGRAM_BLOCKSIZE, len(data))
+                continue
+
+            command = 0x02
+            if i == 0:
+                command |= 0x20
+            else:
+                command &= ~0x20
+            if category in (0x4c, 0x59) and i < 0x10000:
+                command |= 0x10
+            else:
+                command &= ~0x10
+
+            if self.bsl_version >= 0x75:
+                header = bytes([command,
+                                (i >> 8) & 0xff, i & 0xff,
+                                (i >> 24) & 0xff, (i >> 16) & 0xff])
+            elif self.bsl_version >= 0x72:
+                header = bytes([command,
+                                (i >> 8) & 0xff, i & 0xff, 0x5a, 0xa5])
+            else:
+                header = bytes([command, (i >> 8) & 0xff, i & 0xff])
+            packet = header + block
+            needed = self.PROGRAM_BLOCKSIZE + len(header)
+            if len(packet) < needed:
+                packet += b"\x00" * (needed - len(packet))
+            self.write_packet(packet)
+            response = self.read_packet()
+            if len(response) < 2 or response[0] != 0x02 or response[1] != 0x54:
+                raise StcProtocolException("incorrect magic in write packet")
+            self.progress_cb(i, self.PROGRAM_BLOCKSIZE, len(data))
+        self.progress_cb(len(data), self.PROGRAM_BLOCKSIZE, len(data))
+
+    def _iap_delay(self, clock_hz):
+        """FUN_0043c1f0 IAP wait byte for the current model category."""
+        category = category_for_magic(self.model.magic)
+        if category >= 0x35:
+            value = (int(clock_hz) + 0x7a120) // 1000000
+            if value >= 0x3f:
+                value = 0x3f
+            return value | 0x80
+        return self.get_iap_delay(clock_hz)
 
     def calibrate(self):
         """Calibrate user clock and switch baudrate (FUN_0043ed40).
@@ -2192,16 +2316,34 @@ class Stc8Protocol(Stc15Protocol):
 
         print("Switching to %d baud: " % self.baud_transfer, end="")
         sys.stdout.flush()
-        packet = bytes([0x01, 0x00, 0x00])
-        bauds = self.baud_transfer * 4
-        packet += struct.pack(">H", round(65536 - 24E6 / bauds))
-        packet += bytes([self.trim_value[1], self.trim_value[0]])
-        packet += bytes([self.get_iap_delay(24E6)])
+        last_packet = packet
+        packet = self._baud_switch_packet(last_packet)
         self.write_packet(packet)
         response = self.read_packet()
         if len(response) < 1 or response[0] != 0x01:
             raise StcProtocolException("incorrect magic in handshake packet")
         self.ser.baudrate = self.baud_transfer
+
+    def _baud_switch_packet(self, last_calibration_packet):
+        """Build the 0x01 baud-switch packet as FUN_00440110 does.
+
+        For all supported STC8/STC32 categories this+0x1a4 == 1, so the
+        official tool only writes bytes 0..4 and 7.  Bytes 5/6 retain the
+        residual bytes 5/6 from the last calibration challenge (the 26-byte
+        round-2 packet).  We reproduce that wire behaviour exactly; these
+        bytes are ignored by the target in this baud-generator mode.
+        """
+        clock = getattr(self, "program_clock_hz", 24000000) or 24000000
+        bauds = self.baud_transfer * 4
+        reload_value = int(clock / bauds + 0.5) & 0xffff
+        packet = bytearray([0x01, 0x00, 0x00])
+        packet += struct.pack(">H", (0x10000 - reload_value) & 0xffff)
+        if last_calibration_packet is not None and len(last_calibration_packet) >= 7:
+            packet += last_calibration_packet[5:7]
+        else:
+            packet += bytes([self.trim_value[1], self.trim_value[0]])
+        packet += bytes([self._iap_delay(clock)])
+        return bytes(packet)
 
     def build_options_stc8h8k64u(self):
         """Build option payload as STC-ISP v6.96S does for STC8H8K64U.
@@ -2441,6 +2583,7 @@ class Stc8dProtocol(Stc8Protocol):
                            (packet[3 + 2 * best] & 0x03) + range_base)
         self.trim_frequency = freqs[best] // divider
         self.trim_divider = divider
+        self._switch_reserved = bytes(packet[5:7])
 
     def _calibrate_modern(self, user_speed):
         """Calibrate using FUN_0043f730 (BSL versions 7.4 and newer).
@@ -2508,9 +2651,11 @@ class Stc8dProtocol(Stc8Protocol):
                 center = self._interpolate_calibration_trim(
                     scaled_target, c6, c7, 8)
                 found = True
-            else:
+            elif ((freqs[7] * divider) // (divider + 1) <
+                  scaled_target):
                 # Gap between the upper bound of range 2 and the lower
-                # bound of range 3: pick the nearer boundary.
+                # bound of range 3: the official tool only accepts it
+                # when the last measured range cannot cover the target.
                 if c6 - scaled_target < scaled_target - c5:
                     trim_range = 3
                     center = 0
@@ -2568,6 +2713,7 @@ class Stc8dProtocol(Stc8Protocol):
                            packet[3 + 2 * best])
         self.trim_frequency = freqs[best] // divider
         self.trim_divider = divider
+        self._switch_reserved = bytes(packet[5:7])
 
     def choose_range(self, packet, response, target_count):
         """Legacy helper for selecting a coarse trim range.
@@ -2641,13 +2787,12 @@ class Stc8dProtocol(Stc8Protocol):
         # switch to programming frequency
         print("Switching to %d baud: " % self.baud_transfer, end="")
         sys.stdout.flush()
-        packet = bytes([0x01, 0x00, 0x00])
-        bauds = self.baud_transfer * 4
-        packet += struct.pack(">H", round(65536 - 24E6 / bauds))
-        packet += bytes([self.trim_value[1], self.trim_value[0]])
-        # STC8A8K64D4/STC8H8K64U use a fixed 24 MHz programming clock;
-        # FUN_0043c1f0() returns 0x98 for this category.
-        packet += bytes([0x98])
+        reserved = getattr(self, "_switch_reserved", None)
+        if reserved is not None and len(reserved) == 2:
+            last_packet = bytes([0, 0, 0, 0, 0]) + reserved + bytes([0])
+        else:
+            last_packet = None
+        packet = self._baud_switch_packet(last_packet)
         self.write_packet(packet)
         response = self.read_packet()
         if len(response) < 1 or response[0] != 0x01:

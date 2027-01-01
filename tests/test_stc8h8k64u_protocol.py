@@ -116,9 +116,11 @@ class Stc8h8k64uCalibrationTests(unittest.TestCase):
 
         switch_packet, epilogue = protocol.written[2]
         self.assertEqual(epilogue, 0)
+        # FUN_00440110 leaves bytes 5/6 from the last calibration
+        # challenge (range byte for pair 1 and center-5).
         self.assertEqual(
             switch_packet,
-            bytes([0x01, 0x00, 0x00, 0xff, 0xcc, 0x00, 0x7a, 0x98]))
+            bytes([0x01, 0x00, 0x00, 0xff, 0xcc, 0x00, 0x7b, 0x98]))
         self.assertEqual(protocol.ser.baudrate, 115200)
 
     def test_modern_round2_clamps_center(self):
@@ -208,7 +210,7 @@ class Stc8h8k64uCalibrationTests(unittest.TestCase):
         self.assertEqual(epilogue, 0)
         self.assertEqual(
             switch_packet,
-            bytes([0x01, 0x00, 0x00, 0xff, 0xcc, 0x03, 0x3f, 0x98]))
+            bytes([0x01, 0x00, 0x00, 0xff, 0xcc, 0x01, 0x3f, 0x98]))
 
     def test_compact_divider_search(self):
         round1 = calibration_response(

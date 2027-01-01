@@ -2988,7 +2988,9 @@ class StcUsb8Protocol(Stc8dProtocol):
 
     def initialize_status(self, packet):
         super().initialize_status(packet)
-        self.bsl_minor = packet[22] & 0x0f
+        # Official FUN_0043cc40 stores the full status byte 22 into
+        # this+0x17c and compares that value in the BSL feature checks.
+        self.bsl_minor = packet[22]
         status = self.raw_status if self.raw_status else bytes(packet).ljust(64, b"\x00")
         mode, selected = select_preset_trim(
             self.model.magic, self.trim_frequency, self.bsl_version,
@@ -3007,12 +3009,13 @@ class StcUsb8Protocol(Stc8dProtocol):
                     "uncalibrated, please provide a trim value")
             self.trim_frequency = frequency
             self.trim_value = (status[5], status[6])
-            self.trim_divider = status[7] or 1
+            self.trim_divider = status[7]
 
     def handshake(self):
         print("Initializing: ", end="")
         sys.stdout.flush()
 
+        time.sleep(0.01)
         self.write_packet(bytes([0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
                                  0x00, 0x80]))
         response = self.read_packet()
@@ -3078,6 +3081,7 @@ class StcUsb8Protocol(Stc8dProtocol):
         if len(response) != 8 or response[0] != 0x03:
             raise StcProtocolException("incorrect magic in erase packet")
         self.uid = response[1:8]
+        time.sleep(0.01)
         print("done")
 
     def program_flash(self, data):
@@ -3123,6 +3127,7 @@ class StcUsb8Protocol(Stc8dProtocol):
         print("Setting options: ", end="")
         sys.stdout.flush()
 
+        time.sleep(0.01)
         packet = bytes([0x04, 0x00, 0x00, 0x5a, 0xa5])
         packet += self.build_options()
         self.write_packet(packet)
